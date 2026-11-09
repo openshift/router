@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Compare route informer resync costs using standalone OpenShift routers."""
+
+import argparse
+import base64
+import datetime
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+
+LABEL = "router-resync-test"
+ROUTER_NAMESPACE = "openshift-ingress"
+ROUTER_NAME = "resync-test"
+METRIC_PREFIXES = ("process_", "go_", "template_router_", "rest_client_")
+
+
+def utc():
+    """Return an ISO timestamp suitable for joining samples and pod logs."""
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def write_json(path, value):
+    """Persist a JSON artifact with readable, stable formatting."""
+    path.write_text(json.dumps(value, indent=2) + "\n")
+
+
+def append_json(path, value):
+    """Append one independently readable observation."""
+    with path.open("a") as stream:
+        stream.write(json.dumps(value) + "\n")
+
+
+def epoch(timestamp):
+    """Convert a Kubernetes RFC3339 timestamp to Unix seconds."""
+    return datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp()
+
+
+class OC:
+    """Run oc with an explicit context and bounded requests."""
+
+    def __init__(self, context):
+        self.prefix = ["oc", "--context", context, "--request-timeout=30s"]
+        self.stream_prefix = ["oc", "--context", context, "--request-timeout=0"]
+
+    def run(self, *args, data=None, timeout=90):
+        result = subprocess.run(self.prefix + list(args), input=data, text=True,
+                                capture_output=True, timeout=timeout, check=False)
+        if result.returncode:
+            raise RuntimeError(f"oc {' '.join(args[:5])}: {result.stderr.strip()}")
+        return result.stdout
+
+    def get(self, *args):
+        return json.loads(self.run("get", *args, "-o", "json"))
+
+    def apply(self, objects):
+        self.run("apply", "--server-side", "--field-manager=router-resync-test", "-f", "-",
+                 data=json.dumps({"apiVersion": "v1", "kind": "List", "items": objects}),
+                 timeout=300)
+
+    def spawn(self, args, output, errors):
+        return subprocess.Popen(self.stream_prefix + args, stdout=output, stderr=errors, text=True)
+
+    def server(self):
+        return self.run("config", "view", "--minify", "-o",
+                        "jsonpath={.clusters[0].cluster.server}").strip()
+
+
+def stop(process):
+    """Reap a local oc process, including a blocked port forward or watch."""
+    if process is None:
+        return
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def metadata(name, namespace, run_id, **labels):
+    """Label every resource so collection and cleanup have the same scope."""
+    result = {"name": name, "labels": {LABEL: run_id, **labels}}
+    if namespace:
+        result["namespace"] = namespace
+    return result
+
+
+def route(name, namespace, run_id, service, mode="plain", cert="", key=""):
+    """Build one Route, keeping the probe independent of the scale workload."""
+    spec = {"host": f"{name}.{namespace}.example.test", "to": {"kind": "Service", "name": service},
+            "port": {"targetPort": "http"}}
+    if mode == "inline":
+        spec["tls"] = {"termination": "edge", "certificate": cert, "key": key}
+    elif mode == "external":
+        spec["tls"] = {"termination": "edge", "externalCertificate": {"name": name}}
+    return {"apiVersion": "route.openshift.io/v1", "kind": "Route",
+            "metadata": metadata(name, namespace, run_id, workload="bulk" if service == "bulk" else "probe"),
+            "spec": spec}
+
+
+def workload(namespace, config, cert="", key=""):
+    """Yield resources without retaining thousands of certificate copies."""
+    run_id = config["run_id"]
+    yield {"apiVersion": "v1", "kind": "Namespace", "metadata": metadata(namespace, None, run_id)}
+    for name in ("bulk", "probe"):
+        yield {"apiVersion": "v1", "kind": "Service", "metadata": metadata(name, namespace, run_id),
+               "spec": {"ports": [{"name": "http", "port": 8080, "targetPort": 8080}]}}
+    yield {"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+           "metadata": metadata("probe", namespace, run_id,
+                                **{"kubernetes.io/service-name": "probe", "endpointslice.kubernetes.io/managed-by": LABEL}),
+           "addressType": "IPv4", "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+           "endpoints": [{"addresses": ["192.0.2.10"], "conditions": {"ready": True}}]}
+    if config["mode"] == "external":
+        yield {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+               "metadata": metadata("secret-reader", namespace, run_id),
+               "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list", "watch"]}]}
+        yield {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+               "metadata": metadata("secret-reader", namespace, run_id),
+               "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "secret-reader"},
+               "subjects": [{"kind": "ServiceAccount", "name": "router", "namespace": ROUTER_NAMESPACE}]}
+    yield route("probe", namespace, run_id, "probe")
+    for index in range(config["count"]):
+        name = f"r-{index:06d}"
+        if config["mode"] == "external":
+            yield {"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
+                   "metadata": metadata(name, namespace, run_id),
+                   "data": {"tls.crt": base64.b64encode(cert.encode()).decode(),
+                            "tls.key": base64.b64encode(key.encode()).decode()}}
+        yield route(name, namespace, run_id, "bulk", config["mode"], cert, key)
+
+
+def infrastructure(arm, config):
+    """Build a router without changing the managed ingress deployment."""
+    name, namespace = arm["deployment"], arm["namespace"]
+    labels = {LABEL: config["run_id"], "app": name}
+    args = ["--v=2", "--vmodule=reflector=4", f"--namespace={namespace}",
+            f"--name={ROUTER_NAME}", "--router-canonical-hostname=resync.example.test",
+            "--update-status=true", "--extended-validation=true", "--watch-endpoints=false",
+            f"--allow-external-certificates={'true' if config['mode'] == 'external' else 'false'}",
+            f"--resync-interval={config['resync_seconds']}s", "--metrics-type=haproxy",
+            "--listen-addr=:1936"]
+    container = {
+        "name": "router", "image": arm["image"], "imagePullPolicy": "Always",
+        "command": ["/usr/bin/openshift-router"], "args": args,
+        "env": [{"name": "STATS_PORT", "value": "1936"},
+                {"name": "STATS_USERNAME", "value": "resync"},
+                {"name": "STATS_PASSWORD", "value": "resync-test"},
+                {"name": "ROUTER_SERVICE_HTTP_PORT", "value": "8080"},
+                {"name": "ROUTER_SERVICE_HTTPS_PORT", "value": "8443"}],
+        "resources": {"requests": {"cpu": config["cpu_request"], "memory": config["memory_request"]},
+                      "limits": {"cpu": config["cpu_limit"], "memory": config["memory_limit"]}},
+        "readinessProbe": {"httpGet": {"path": "/healthz/ready", "port": 1936},
+                           "periodSeconds": 2, "failureThreshold": 300},
+        "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": False,
+                            "capabilities": {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]}},
+    }
+    deployment = {"apiVersion": "apps/v1", "kind": "Deployment",
+                  "metadata": metadata(name, ROUTER_NAMESPACE, config["run_id"]),
+                  "spec": {"replicas": 1, "selector": {"matchLabels": {"app": name}},
+                           "template": {"metadata": {"labels": labels},
+                                        "spec": {"serviceAccountName": "router", "terminationGracePeriodSeconds": 10,
+                                                 "nodeSelector": {"kubernetes.io/arch": config["arch"]},
+                                                 "containers": [container]}}}}
+    if config.get("node"):
+        deployment["spec"]["template"]["spec"]["nodeSelector"]["kubernetes.io/hostname"] = config["node"]
+    # The managed ingress namespace may have deny-all ingress and egress policies.
+    policy = {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+              "metadata": metadata(name, ROUTER_NAMESPACE, config["run_id"]),
+              "spec": {"podSelector": {"matchLabels": {"app": name}},
+                       "policyTypes": ["Ingress", "Egress"], "ingress": [{}], "egress": [{}]}}
+    return [policy, deployment]
+
+
+def render(args):
+    """Create inspectable manifests without contacting a cluster."""
+    root = Path(args.results_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    if any(root.iterdir()):
+        raise RuntimeError(f"results directory must be empty: {root}")
+    config = vars(args).copy()
+    config.pop("function", None)
+    config["run_id"] = datetime.datetime.now(datetime.timezone.utc).strftime("rr-%m%d%H%M%S") + f"-{os.getpid()}"
+    config["results_dir"] = str(root)
+    config["arms"] = [{"name": name, "image": config[f"{name}_image"],
+                       "namespace": f"{config['run_id']}-{name}",
+                       "deployment": f"{config['run_id']}-{name}"}
+                      for name in args.order.split(",")]
+    cert = key = ""
+    if args.mode != "plain":
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes",
+                        "-days", "7", "-subj", "/CN=resync.example.test", "-keyout", str(root / "tls.key"),
+                        "-out", str(root / "tls.crt")], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cert, key = (root / "tls.crt").read_text(), (root / "tls.key").read_text()
+    for arm in config["arms"]:
+        directory = root / arm["name"]
+        directory.mkdir()
+        write_json(directory / "router.json", {"apiVersion": "v1", "kind": "List", "items": infrastructure(arm, config)})
+        batch = []
+        number = 0
+        for obj in workload(arm["namespace"], config, cert, key):
+            batch.append(obj)
+            if len(batch) == 100:
+                write_json(directory / f"workload-{number:04d}.json", {"apiVersion": "v1", "kind": "List", "items": batch})
+                batch = []
+                number += 1
+        if batch:
+            write_json(directory / f"workload-{number:04d}.json", {"apiVersion": "v1", "kind": "List", "items": batch})
+    write_json(root / "run.json", config)
+    return config
+
+
+def admitted(route_object, host=None):
+    """Check only the standalone router's ingress, ignoring default ingress."""
+    return any(ingress.get("routerName") == ROUTER_NAME and
+               (host is None or ingress.get("host") == host) and
+               any(c.get("type") == "Admitted" and c.get("status") == "True"
+                   for c in ingress.get("conditions", []))
+               for ingress in route_object.get("status", {}).get("ingress", []))
+
+
+def parse_metrics(body):
+    """Keep relevant samples, preserving labels and absent metrics."""
+    result = {}
+    for line in body.splitlines():
+        if line.startswith(METRIC_PREFIXES):
+            match = re.match(r"(\w+(?:\{.*\})?)\s+(\S+)", line)
+            if match:
+                value = float(match[2])
+                if math.isfinite(value):
+                    result[match[1]] = value
+    return result
+
+
+def field(line, name):
+    """Read both klog and klogr key/value spellings."""
+    match = re.search(r'(?:^|\s)"?' + re.escape(name) + r'"?=(?:"([^"]*)"|(\S+))', line)
+    return (match[1] if match[1] is not None else match[2]) if match else None
+
+
+def resyncs(log_text):
+    """Identify Route reflector resync starts rather than guessing from uptime."""
+    reflectors = {field(line, "reflector") for line in log_text.splitlines()
+                  if "Starting reflector" in line and field(line, "type") in ("*v1.Route", "v1.Route", "Route")}
+    events = []
+    for line in log_text.splitlines():
+        if "Forcing resync" in line and field(line, "reflector") in reflectors - {None}:
+            try:
+                timestamp = line.split()[0]
+                events.append({"time": timestamp, "epoch": epoch(timestamp)})
+            except (ValueError, IndexError):
+                continue
+    return events
+
+
+def wait_until(predicate, timeout, description, interval=1):
+    """Wait for an observable result; propagate API and process failures."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"timed out waiting for {description}")
+        time.sleep(interval)
+
+
+def pod(oc, arm):
+    """Require exactly one live pod to keep the measurement unambiguous."""
+    pods = [p for p in oc.get("pods", "-n", ROUTER_NAMESPACE, "-l", f"app={arm['deployment']}")["items"]
+            if not p["metadata"].get("deletionTimestamp")]
+    if len(pods) != 1:
+        raise RuntimeError(f"expected one test router pod, found {len(pods)}")
+    return pods[0]
+
+
+def preflight(oc, config, root):
+    """Capture cluster provenance and validate prerequisites before mutations."""
+    version = oc.get("clusterversion", "version")
+    write_json(root / "clusterversion.json", version)
+    actual = version.get("status", {}).get("desired", {}).get("version", "")
+    if actual != "4.22.17":
+        raise RuntimeError(f"expected stock OCP 4.22.17, found {actual!r}")
+    if oc.run("auth", "can-i", "*", "*", "--all-namespaces").strip() != "yes":
+        raise RuntimeError("cluster-admin privileges are required")
+    oc.get("serviceaccount", "router", "-n", ROUTER_NAMESPACE)
+    write_json(root / "managed-router-before.json", oc.get("deployment", "router-default", "-n", ROUTER_NAMESPACE))
+    write_json(root / "featuregates.json", oc.get("featuregate", "cluster"))
+    nodes = oc.get("nodes")
+    write_json(root / "nodes.json", nodes)
+    eligible = [node for node in nodes["items"]
+                if node["metadata"]["labels"].get("kubernetes.io/arch") == config["arch"]
+                and not node.get("spec", {}).get("unschedulable")
+                and any(c["type"] == "Ready" and c["status"] == "True" for c in node.get("status", {}).get("conditions", []))]
+    if config.get("node"):
+        eligible = [n for n in eligible if n["metadata"]["labels"].get("kubernetes.io/hostname") == config["node"]]
+    eligible = [n for n in eligible if not any(t.get("effect") in ("NoSchedule", "NoExecute")
+                                             for t in n.get("spec", {}).get("taints", []))]
+    if not eligible:
+        raise RuntimeError("no ready, schedulable node matches the requested architecture/node")
+    eligible.sort(key=lambda n: ("node-role.kubernetes.io/worker" not in n["metadata"]["labels"], n["metadata"]["name"]))
+    config["node"] = eligible[0]["metadata"]["labels"]["kubernetes.io/hostname"]
+    # Do not change FeatureGates on a factory cluster. The server dry run below
+    # checks externalCertificate availability when that workload is requested.
+    for arm in config["arms"]:
+        existing = json.loads(oc.run("get", "namespace", arm["namespace"], "--ignore-not-found", "-o", "json").strip() or "null")
+        if existing:
+            raise RuntimeError(f"namespace already exists: {arm['namespace']}")
+    config["server"] = oc.server()
+    write_json(root / "run.json", config)
+    for arm in config["arms"]:
+        write_json(root / arm["name"] / "router.json", {"apiVersion": "v1", "kind": "List", "items": infrastructure(arm, config)})
+
+
+def check_owned(obj, config):
+    """Refuse cleanup of resources not owned by this recorded run."""
+    if obj["metadata"].get("labels", {}).get(LABEL) != config["run_id"]:
+        raise RuntimeError(f"resource is not owned by this run: {obj['metadata']['name']}")
+
+
+def cleanup_arm(oc, arm, config):
+    """Delete only explicitly named, ownership-checked test resources."""
+    for kind, name, namespace in (("deployment", arm["deployment"], ROUTER_NAMESPACE),
+                                  ("networkpolicy", arm["deployment"], ROUTER_NAMESPACE),
+                                  ("namespace", arm["namespace"], None)):
+        scope = ["-n", namespace] if namespace else []
+        raw = oc.run("get", kind, name, *scope, "--ignore-not-found", "-o", "json")
+        if raw.strip():
+            check_owned(json.loads(raw), config)
+            oc.run("delete", kind, name, *scope, "--request-timeout=0", "--wait=true", "--timeout=180s", timeout=210)
+    wait_until(lambda: not oc.get("pods", "-n", ROUTER_NAMESPACE, "-l", f"app={arm['deployment']}")["items"],
+               180, "test router pod termination")
+
+
+def snapshot_routes(oc, arm, destination):
+    """Save the unchanged workload separately from the intentionally changing probe."""
+    write_json(destination, oc.get("routes", "-n", arm["namespace"], "-l", "workload=bulk"))
+
+
+def check_external_field(oc, arm, config):
+    """Reject API servers that silently prune the feature-gated field."""
+    test_route = route("feature-check", arm["namespace"], config["run_id"], "bulk", "external")
+    returned = json.loads(oc.run("create", "--dry-run=server", "-o", "json", "-f", "-", data=json.dumps(test_route)))
+    if returned.get("spec", {}).get("tls", {}).get("externalCertificate", {}).get("name") != "feature-check":
+        raise RuntimeError("API server did not preserve spec.tls.externalCertificate; the feature must already be enabled")
+
+
+def probe(oc, arm, pod_name, sequence, timeout):
+    """Measure status and persisted configuration propagation, without live backends."""
+    namespace = arm["namespace"]
+    host = f"probe-{sequence}.{namespace}.example.test"
+    address = f"192.0.2.{10 + sequence % 2}"
+    started = time.time()
+    oc.run("patch", "route", "probe", "-n", namespace, "--type=merge", "-p", json.dumps({"spec": {"host": host}}))
+    wait_until(lambda: admitted(oc.get("route", "probe", "-n", namespace), host), timeout, "probe route status", 0.5)
+    status_seconds = time.time() - started
+
+    def configured(value, filename):
+        # Arguments are passed directly to grep; hosts/IPs are never shell code.
+        try:
+            oc.run("exec", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--",
+                   "grep", "-F", "-q", "--", value, filename)
+            return True
+        except RuntimeError as error:
+            if "exit code 1" in str(error):
+                return False
+            raise
+
+    wait_until(lambda: configured(host, "/var/lib/haproxy/conf/os_http_be.map"), timeout, "probe host map", 0.5)
+    route_seconds = time.time() - started
+    endpoint_start = time.time()
+    oc.run("patch", "endpointslice", "probe", "-n", namespace, "--type=merge", "-p",
+           json.dumps({"endpoints": [{"addresses": [address], "conditions": {"ready": True}}]}))
+    wait_until(lambda: configured(address + ":8080", "/var/lib/haproxy/conf/haproxy.config"), timeout,
+               "probe endpoint configuration", 0.5)
+    return {"time": utc(), "started_epoch": started, "sequence": sequence,
+            "status_seconds": status_seconds, "route_config_seconds": route_seconds,
+            "endpoint_config_seconds": time.time() - endpoint_start}
+
+
+def measure(oc, arm, config, directory):
+    """Observe a quiet resync followed by a resync with periodic change probes."""
+    processes = []
+    streams = []
+    try:
+        started = time.time()
+        objects = json.loads((directory / "router.json").read_text())["items"]
+        oc.apply(objects)
+        oc.run("rollout", "status", "deployment/" + arm["deployment"], "-n", ROUTER_NAMESPACE,
+               "--request-timeout=0", f"--timeout={config['startup_timeout']}s", timeout=config["startup_timeout"] + 30)
+        router_pod = pod(oc, arm)
+        write_json(directory / "pod-start.json", router_pod)
+        status = router_pod["status"]["containerStatuses"][0]
+        if status.get("restartCount", 0):
+            raise RuntimeError("router restarted during startup; inspect artifacts")
+        ready = next(c for c in router_pod["status"]["conditions"] if c["type"] == "Ready")
+        write_json(directory / "startup.json", {"wall_seconds": time.time() - started,
+                   "container_to_ready_seconds": epoch(ready["lastTransitionTime"]) - epoch(status["state"]["running"]["startedAt"]),
+                   "image_id": status.get("imageID"), "node": router_pod["spec"]["nodeName"]})
+        pod_name = router_pod["metadata"]["name"]
+        for filename, command in (("router.log", ["logs", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--timestamps=true", "--follow"]),
+                                  ("route-watch.json", ["get", "routes", "-n", arm["namespace"], "-l", "workload=bulk", "--watch-only", "--output-watch-events", "-o", "json"])):
+            output, errors = (directory / filename).open("w"), (directory / (filename + ".stderr")).open("w")
+            streams.extend([output, errors])
+            processes.append(oc.spawn(command, output, errors))
+        wait_until(lambda: len(routes := oc.get("routes", "-n", arm["namespace"], "-l", "workload=bulk")["items"]) == config["count"]
+                   and all(admitted(r) for r in routes), config["startup_timeout"], "all test routes admitted", 5)
+        time.sleep(config["settle_seconds"])
+        forward_log = directory / "port-forward.log"
+        output, errors = forward_log.open("w"), (directory / "port-forward.stderr").open("w")
+        streams.extend([output, errors])
+        processes.append(oc.spawn(["port-forward", "--address=127.0.0.1", "-n", ROUTER_NAMESPACE,
+                                   "pod/" + pod_name, ":1936"], output, errors))
+        wait_until(lambda: "Forwarding from 127.0.0.1:" in forward_log.read_text(), 30, "metrics port forward")
+        port = re.search(r"Forwarding from 127\.0\.0\.1:(\d+)", forward_log.read_text())[1]
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers={
+            "Authorization": "Basic " + base64.b64encode(b"resync:resync-test").decode()})
+        snapshot_routes(oc, arm, directory / "routes-before.json")
+        observation_start = time.time()
+        write_json(directory / "observation.json", {"started_epoch": observation_start, "time": utc()})
+        deadline = observation_start + config["resync_seconds"] * (config["cycles"] + 1) + config["tail_seconds"] + 300
+        last_probe, sequence, last_heartbeat = 0, 0, 0
+        quiet_end = None
+        events = []
+        while True:
+            tick = time.monotonic()
+            if any(p.poll() is not None for p in processes):
+                raise RuntimeError("a log stream, Route watch, or port forward stopped; inspect stderr artifacts")
+            with urllib.request.urlopen(request, timeout=30) as response:
+                metrics = parse_metrics(response.read().decode())
+            if "process_cpu_seconds_total" not in metrics or "template_router_reload_seconds_count" not in metrics:
+                raise RuntimeError("required process/reload metrics are missing")
+            events = [e for e in resyncs((directory / "router.log").read_text()) if e["epoch"] >= observation_start]
+            now = time.time()
+            # Keep the first observed cycle quiet, including its tail. Later
+            # cycles include probes, whose reloads are expected and separated.
+            phase = "probes" if quiet_end is not None and config["probe_interval"] else "quiet"
+            append_json(directory / "samples.jsonl", {"time": utc(), "epoch": now, "phase": phase, "metrics": metrics})
+            if events and quiet_end is None and now >= events[0]["epoch"] + config["tail_seconds"]:
+                quiet_end = now
+                snapshot_routes(oc, arm, directory / "routes-quiet-end.json")
+            if phase == "probes" and now - last_probe >= config["probe_interval"]:
+                sequence += 1
+                append_json(directory / "probes.jsonl", probe(oc, arm, pod_name, sequence, config["probe_timeout"]))
+                last_probe = time.time()
+            if now - last_heartbeat >= 60:
+                print(f"{utc()} {arm['name']}: {len(events)}/{config['cycles']} observed Route resyncs; phase={phase}", flush=True)
+                last_heartbeat = now
+                current = pod(oc, arm)
+                if current["metadata"]["uid"] != router_pod["metadata"]["uid"] or current["status"]["containerStatuses"][0].get("restartCount", 0):
+                    raise RuntimeError("router pod was replaced or restarted during measurement")
+            if len(events) >= config["cycles"] and now >= events[-1]["epoch"] + config["tail_seconds"]:
+                break
+            if now > deadline:
+                raise RuntimeError(f"only {len(events)} Route resyncs observed before timeout; no timing-based pass is inferred")
+            time.sleep(max(0, config["sample_seconds"] - (time.monotonic() - tick)))
+        snapshot_routes(oc, arm, directory / "routes-after.json")
+        final_routes = json.loads((directory / "routes-after.json").read_text())["items"]
+        if len(final_routes) != config["count"] or not all(admitted(r) for r in final_routes):
+            raise RuntimeError("bulk routes disappeared or lost admission during measurement")
+        write_json(directory / "pod-end.json", pod(oc, arm))
+        write_json(directory / "coverage.json", {"route_resyncs": events, "quiet_end_epoch": quiet_end,
+                                                "completed": True, "finished": utc()})
+    finally:
+        for process in processes:
+            stop(process)
+        for stream in streams:
+            stream.close()
+
+
+def json_lines(path):
+    """Load line-oriented observations, including an empty interrupted run."""
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+
+
+def metric_delta(samples, name):
+    """Keep unavailable and reset counters distinct from measured zero."""
+    if len(samples) < 2 or any(name not in s["metrics"] for s in samples):
+        return None
+    values = [s["metrics"][name] for s in samples]
+    return values[-1] - values[0] if all(b >= a for a, b in zip(values, values[1:])) else None
+
+
+def counter_total(samples, prefix):
+    """Sum labelled counters only when their complete time series are present."""
+    names = {name for sample in samples for name in sample["metrics"] if name.startswith(prefix)}
+    if not names:
+        return None
+    deltas = [metric_delta(samples, name) for name in names]
+    return sum(deltas) if all(delta is not None for delta in deltas) else None
+
+
+def summarize(root):
+    """Report measurements and coverage without inventing performance thresholds."""
+    config = json.loads((root / "run.json").read_text())
+    report = {"mode": config["mode"], "bulk_routes": config["count"], "resync_seconds": config["resync_seconds"], "arms": {}}
+    for arm in config["arms"]:
+        directory = root / arm["name"]
+        samples, probes = json_lines(directory / "samples.jsonl"), json_lines(directory / "probes.jsonl")
+        coverage = json.loads((directory / "coverage.json").read_text()) if (directory / "coverage.json").exists() else {"completed": False}
+        quiet = [s for s in samples if s["epoch"] <= (coverage.get("quiet_end_epoch") or float("inf"))]
+        cores = [(b["metrics"]["process_cpu_seconds_total"] - a["metrics"]["process_cpu_seconds_total"]) / (b["epoch"] - a["epoch"])
+                 for a, b in zip(samples, samples[1:]) if b["epoch"] > a["epoch"]
+                 and b["metrics"].get("process_cpu_seconds_total", -1) >= a["metrics"].get("process_cpu_seconds_total", 0)]
+        before, after = directory / "routes-before.json", directory / "routes-quiet-end.json"
+        changes = None
+        if before.exists() and after.exists():
+            versions = {r["metadata"]["name"]: r["metadata"]["resourceVersion"] for r in json.loads(before.read_text())["items"]}
+            changes = sum(versions.get(r["metadata"]["name"]) != r["metadata"]["resourceVersion"]
+                          for r in json.loads(after.read_text())["items"])
+        report["arms"][arm["name"]] = {
+            "image": arm["image"], "coverage": coverage,
+            "startup": json.loads((directory / "startup.json").read_text()) if (directory / "startup.json").exists() else None,
+            "pre_observation_router_cpu_seconds": samples[0]["metrics"].get("process_cpu_seconds_total") if samples else None,
+            "samples": len(samples), "peak_sampled_router_cpu_cores": max(cores, default=None),
+            "peak_sampled_router_rss_bytes": max((s["metrics"]["process_resident_memory_bytes"] for s in samples
+                                                  if "process_resident_memory_bytes" in s["metrics"]), default=None),
+            "quiet_reload_delta": metric_delta(quiet, "template_router_reload_seconds_count"),
+            "quiet_gc_cycles": metric_delta(quiet, "go_gc_duration_seconds_count"),
+            "quiet_gc_pause_seconds": metric_delta(quiet, "go_gc_duration_seconds_sum"),
+            "quiet_router_rest_client_requests": counter_total(quiet, "rest_client_requests_total"),
+            "bulk_route_versions_changed_in_quiet_window": changes,
+            "probe_count": len(probes),
+            "max_probe_seconds": {key: max((p[key] for p in probes), default=None)
+                                  for key in ("status_seconds", "route_config_seconds", "endpoint_config_seconds")},
+        }
+    write_json(root / "summary.json", report)
+    return report
+
+
+def run(args):
+    """Run both images sequentially, preserving evidence and failed resources."""
+    config = render(args)
+    root, oc = Path(config["results_dir"]), OC(args.context)
+    try:
+        preflight(oc, config, root)
+        for arm in config["arms"]:
+            directory = root / arm["name"]
+            print(f"{utc()} preparing {arm['name']}: {arm['image']}", flush=True)
+            files = sorted(directory.glob("workload-*.json"))
+            first = json.loads(files[0].read_text())["items"]
+            # Create the namespace separately so authorization and validation see it.
+            oc.apply(first[:1])
+            if args.mode == "external":
+                check_external_field(oc, arm, config)
+            for manifest in files:
+                oc.apply(json.loads(manifest.read_text())["items"])
+            time.sleep(config["settle_seconds"])
+            measure(oc, arm, config, directory)
+            # Only one standalone router is active at a time. Keep manifests and
+            # local evidence; remove the completed arm before the next workload.
+            cleanup_arm(oc, arm, config)
+        write_json(root / "managed-router-after.json", oc.get("deployment", "router-default", "-n", ROUTER_NAMESPACE))
+    except BaseException as error:
+        write_json(root / "failure.json", {"time": utc(), "error": str(error)})
+        for arm in config["arms"]:
+            directory = root / arm["name"]
+            for filename, arguments in (("events.json", ["events", "-n", ROUTER_NAMESPACE]),
+                                        ("pods-failure.json", ["pods", "-n", ROUTER_NAMESPACE, "-l", f"app={arm['deployment']}"])):
+                try:
+                    write_json(directory / filename, oc.get(*arguments))
+                except (RuntimeError, OSError, subprocess.SubprocessError):
+                    pass
+            try:
+                (directory / "router-failure.log").write_text(oc.run("logs", "-n", ROUTER_NAMESPACE,
+                        "deployment/" + arm["deployment"], "-c", "router", "--timestamps=true"))
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                pass
+        print(f"Test incomplete; resources retained. Use the cleanup command documented in hack/router-resync-test.md with results directory {root}", file=sys.stderr)
+        raise
+    finally:
+        summarize(root)
+        print(f"Results: {root}", flush=True)
+
+
+def cleanup(args):
+    """Use saved ownership and cluster identity before deleting a failed run."""
+    root, oc = Path(args.results_dir).resolve(), OC(args.context)
+    config = json.loads((root / "run.json").read_text())
+    if not config.get("server") or oc.server() != config["server"]:
+        raise RuntimeError("context server does not match the recorded cluster")
+    for arm in config["arms"]:
+        cleanup_arm(oc, arm, config)
+
+
+def positive(value):
+    """Validate count and timing arguments before rendering any resources."""
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
+def main(argv=None):
+    """Expose offline rendering, execution, cleanup, and artifact summaries."""
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("render", "run"):
+        sub = commands.add_parser(command)
+        sub.add_argument("--results-dir", required=True)
+        sub.add_argument("--baseline-image", required=True)
+        sub.add_argument("--candidate-image", required=True)
+        sub.add_argument("--baseline-source", help="source commit used to build the baseline image")
+        sub.add_argument("--candidate-source", help="source commit used to build the candidate image")
+        sub.add_argument("--mode", choices=("plain", "inline", "external"), default="plain")
+        sub.add_argument("--count", type=positive, default=2000)
+        sub.add_argument("--order", choices=("baseline,candidate", "candidate,baseline"), default="baseline,candidate")
+        sub.add_argument("--resync-seconds", type=positive, default=1800)
+        sub.add_argument("--cycles", type=positive, default=2)
+        sub.add_argument("--sample-seconds", type=positive, default=5)
+        sub.add_argument("--settle-seconds", type=positive, default=30)
+        sub.add_argument("--tail-seconds", type=positive, default=60)
+        sub.add_argument("--probe-interval", type=int, default=30, help="seconds; 0 disables change probes")
+        sub.add_argument("--probe-timeout", type=positive, default=120)
+        sub.add_argument("--startup-timeout", type=positive, default=1200)
+        sub.add_argument("--arch", default="amd64", choices=("amd64", "arm64"))
+        sub.add_argument("--node", help="pin both routers to this kubernetes.io/hostname")
+        sub.add_argument("--cpu-request", default="500m")
+        sub.add_argument("--cpu-limit", default="2")
+        sub.add_argument("--memory-request", default="512Mi")
+        sub.add_argument("--memory-limit", default="2Gi")
+        if command == "run":
+            sub.add_argument("--context", required=True)
+            sub.set_defaults(function=run)
+        else:
+            sub.set_defaults(function=lambda args: print(f"Manifests: {render(args)['results_dir']}"))
+    sub = commands.add_parser("cleanup")
+    sub.add_argument("--context", required=True)
+    sub.add_argument("--results-dir", required=True)
+    sub.set_defaults(function=cleanup)
+    sub = commands.add_parser("summarize")
+    sub.add_argument("--results-dir", required=True)
+    sub.set_defaults(function=lambda args: print(json.dumps(summarize(Path(args.results_dir).resolve()), indent=2)))
+    args = parser.parse_args(argv)
+    if getattr(args, "probe_interval", 0) < 0:
+        parser.error("--probe-interval must be nonnegative")
+    if getattr(args, "command", None) in ("render", "run"):
+        for image in (args.baseline_image, args.candidate_image):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:@_-]*", image):
+                parser.error("image references must be nonempty and contain no whitespace or shell syntax")
+        if args.command == "run" and not shutil.which("oc"):
+            parser.error("oc must be installed")
+        if args.mode != "plain" and not shutil.which("openssl"):
+            parser.error("openssl must be installed for certificate workloads")
+    try:
+        args.function(args)
+    except KeyboardInterrupt:
+        parser.exit(130, "interrupted\n")
+    except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as error:
+        parser.exit(1, f"error: {error}\n")
+
+
+if __name__ == "__main__":
+    def terminate(signum, frame):
+        """Allow finally blocks to stop child processes on termination."""
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    main()

@@ -1,0 +1,183 @@
+# PR 881 route resync comparison
+
+`router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
+cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
+`oc`; inline and external certificate workloads also require `openssl`.
+The harness has offline unit coverage. Its first live cluster run is still pending.
+
+Each invocation compares two images sequentially for one route count and one
+workload type. Both standalone routers use the existing
+`openshift-ingress/router` service account, the same node, one replica, and the
+same resource requests/limits. Each image receives a fresh workload namespace.
+No operators are scaled, and the managed `router-default` Deployment is not
+changed. The existing default router will also observe and admit the test routes;
+its background resource use remains part of this shared test-cluster environment.
+
+## Images
+
+Use images built from PR 881's base commit and head commit with the same build
+recipe and HAProxy base image. Pass immutable digest references when available.
+`--baseline-source` and `--candidate-source` record the build source; pod
+`imageID` values record the digests actually pulled. Source identifiers supplied
+on the command line are provenance notes, not independent verification of image
+contents. The harness also saves the image and configuration of the factory
+cluster's managed router before and after testing.
+
+Using the stock 4.22.17 router image as the baseline is useful as an additional
+release comparison. It does not isolate PR 881, because unrelated branch and
+dependency changes may be present in the candidate. The script does not build,
+push, or replace any images itself.
+
+## Prepare manifests without a cluster
+
+Use an empty results directory. `render` never calls `oc`.
+
+```sh
+python3 hack/router-resync-test.py render \
+  --baseline-image quay.io/YOUR_ACCOUNT/router@sha256:BASE_DIGEST \
+  --candidate-image quay.io/YOUR_ACCOUNT/router@sha256:HEAD_DIGEST \
+  --mode plain --count 2000 \
+  --results-dir /tmp/router-resync-plain-2000-manifests
+```
+
+Each arm has a router manifest and workload batches of at most 100 objects.
+Review `run.json`, `baseline/router.json`, and `candidate/router.json`.
+`run` renders its own manifests into a new empty directory; it does not consume
+or overwrite a previously rendered run.
+
+## Run the comparison
+
+Use the explicitly named kubeadmin context for every command. Shell variables
+below are examples to fill in after the cluster and images are available.
+
+```sh
+TEST_CONTEXT='YOUR_KUBEADMIN_CONTEXT'
+BASE_IMAGE='quay.io/YOUR_ACCOUNT/router@sha256:BASE_DIGEST'
+HEAD_IMAGE='quay.io/YOUR_ACCOUNT/router@sha256:HEAD_DIGEST'
+
+python3 hack/router-resync-test.py run \
+  --context "$TEST_CONTEXT" \
+  --baseline-image "$BASE_IMAGE" \
+  --candidate-image "$HEAD_IMAGE" \
+  --baseline-source BASE_COMMIT_SHA \
+  --candidate-source HEAD_COMMIT_SHA \
+  --mode plain --count 2000 \
+  --results-dir /tmp/router-resync-plain-2000
+```
+
+Start with plain routes at 2,000 and 10,000. Repeat the same commands using
+`--mode inline` and `--mode external` in fresh result directories to separate
+general route processing, TLS validation, and external Secret overhead.
+External mode uses distinct Secrets with namespace-wide Secret RBAC, matching
+the unrestricted informer topology of the earlier scale test. Certificates
+contain the same RSA-2048 keypair across both arms and all routes, so the test
+varies Secret cardinality without introducing certificate-content differences.
+It does not cover restricted per-Secret informer RBAC or certificate lifecycle
+correctness; those need separate #863-style rotation/deletion/revocation tests.
+
+The externalCertificate API field must already be enabled on the cluster.
+The script verifies this with a server-side dry run and fails with the API
+error if unavailable. It never changes the cluster FeatureGate configuration.
+Plain and inline workloads do not need this field.
+
+The default measurement lasts through **two observed 30-minute Route informer
+resyncs plus a 60-second tail** per image, roughly two hours for the pair after
+setup. Reflection logs identify resync starts using `--vmodule=reflector=4`;
+per-route debug logging stays off. The harness fails if markers cannot be
+identified, rather than assuming elapsed time proves a resync happened.
+Markers establish that replay started; they do not prove every downstream
+handler finished at the marker timestamp.
+
+The first observed cycle is quiet. After its tail, the harness changes a
+separate plain probe Route's hostname and a probe EndpointSlice every 30 seconds.
+The second cycle therefore measures responsiveness while replaying routes.
+Probe changes intentionally cause status writes and HAProxy reloads; their
+measurements are separated from the first quiet window. `--probe-interval 0`
+disables them for a fully quiet run. `--cycles 1 --probe-interval 0` is useful
+for a shorter quiet-only run.
+
+Other controls:
+
+- `--order candidate,baseline` reverses the order for a repeat to check warm-cache
+  and cluster-drift effects.
+- `--node HOSTNAME` selects the worker. Otherwise preflight chooses one ready,
+  schedulable, untainted node, preferring workers, and pins both arms to it.
+- `--cpu-request`, `--cpu-limit`, `--memory-request`, and `--memory-limit` control
+  identical pod resources. Defaults are 500m/2 CPU and 512Mi/2Gi memory.
+- `--sample-seconds 1` gives finer CPU/GC sampling than the default five seconds.
+- `--resync-seconds 60` can exercise harness plumbing quickly, using, for example,
+  `--count 20 --settle-seconds 5 --tail-seconds 10 --probe-interval 5`.
+  Shortening resync also changes contention-tracker timing. Such runs are
+  diagnostic and do not verify behavior at the default 30 minutes.
+
+## Evidence and interpretation
+
+`summary.json` combines both arms. Rebuild it, including after an interrupted run:
+
+```sh
+python3 hack/router-resync-test.py summarize \
+  --results-dir /tmp/router-resync-plain-2000
+```
+
+Artifacts include:
+
+- Cluster version, FeatureGates, node configuration, image digests, pod state,
+  and supplied source identifiers.
+- Startup wall time including scheduling/pull, container-start-to-readiness time,
+  and cumulative router CPU before observation. Readiness can precede completion
+  of synthetic startup replay; cumulative CPU includes startup, replay, admission
+  feedback, and settling. These are not an isolated replay benchmark.
+- Timestamped Go process CPU, resident memory, GC counts/pause time, config-write
+  and reload metrics in `samples.jsonl`. The summary's CPU peak is an interval
+  average at the sampling resolution, and refers to the Go router process,
+  excluding separate HAProxy processes. It does not report container CPU
+  throttling or prove that short spikes were absent.
+- Client API request counters if the image exports them. Missing counters are
+  reported as `null`, not zero API traffic. Establishing API traffic beyond those
+  counters requires separate cluster audit/monitoring analysis.
+- Bulk Route snapshots and a Route watch, excluding the changing probe.
+  ResourceVersion changes show API object changes by any writer; they are not
+  attributed solely to the test router. Watch stderr must be checked if inspecting
+  the raw event stream, even when before/after snapshots are present.
+- Quiet-window reload deltas and bulk Route version changes. For an admitted,
+  stable workload, expect no extra reloads or status churn during a quiet resync.
+  The script reports these observations; it does not silently choose a CPU or
+  latency regression threshold or declare performance acceptable.
+- Probe status, route-map, and endpoint-config propagation timings in
+  `probes.jsonl`. These include `oc` request/polling overhead. Probe backends use
+  documentation-only IP addresses; the check verifies persisted HAProxy
+  configuration, not live HTTP availability or a successful HAProxy reload.
+  Join probe `started_epoch` with resync epochs and metric timestamps to examine
+  changes around the second resync, rather than relying only on maximum latency.
+
+Require `coverage.completed: true` for both arms and the expected resync markers
+before interpreting a comparison. A successful process exit means data collection
+completed and all bulk routes remained admitted at the final snapshot. It does
+not certify PR correctness or acceptable performance. Compare time series around
+resync, repeat suspicious differences in reverse order, and inspect reload failures,
+Route events, pod restarts, node load, and CPU limits before attributing a result.
+
+## Cleanup and interruption
+
+Completed arms are deleted before the next image runs. Local manifests and
+evidence remain. On failure or interruption, the current test resources remain
+for inspection and the failure is recorded. Local log/watch/port-forward processes
+are stopped on normal exit, Ctrl-C, and SIGTERM. SIGKILL cannot run cleanup.
+
+```sh
+python3 hack/router-resync-test.py cleanup \
+  --context "$TEST_CONTEXT" \
+  --results-dir /tmp/router-resync-plain-2000
+```
+
+Cleanup verifies the API server URL against the recorded run and checks ownership
+labels before deleting each named test Deployment, NetworkPolicy, and Namespace.
+It never deletes by an unconstrained selector. Results directories use private
+permissions and contain synthetic TLS private keys in certificate modes.
+
+## Local checks
+
+```sh
+python3 -m unittest discover -s hack -p test_router_resync.py -v
+python3 -m py_compile hack/router-resync-test.py hack/test_router_resync.py
+```

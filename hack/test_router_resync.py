@@ -1,0 +1,304 @@
+"""Offline tests for manifest isolation and resync evidence interpretation."""
+
+import argparse
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+
+SPEC = importlib.util.spec_from_file_location("router_resync", Path(__file__).with_name("router-resync-test.py"))
+HARNESS = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(HARNESS)
+
+
+def configuration(**overrides):
+    """Supply a small, deterministic test run."""
+    values = dict(run_id="rr-unit", baseline_image="example.test/router:base",
+                  candidate_image="example.test/router:head", mode="plain", count=3,
+                  order="baseline,candidate", resync_seconds=1800, cycles=2,
+                  sample_seconds=5, settle_seconds=30, tail_seconds=60,
+                  probe_interval=30, probe_timeout=120, startup_timeout=1200,
+                  arch="amd64", node=None, cpu_request="500m", cpu_limit="2",
+                  memory_request="512Mi", memory_limit="2Gi")
+    values.update(overrides)
+    return values
+
+
+class ManifestTests(unittest.TestCase):
+    """Exercise generated API objects rather than relying on a cluster."""
+
+    def test_plain_workload_has_no_certificates_or_secret_rbac(self):
+        objects = list(HARNESS.workload("rr-unit-baseline", configuration()))
+        self.assertEqual(sum(o["kind"] == "Route" for o in objects), 4)
+        self.assertFalse(any(o["kind"] in ("Secret", "Role", "RoleBinding") for o in objects))
+        for obj in objects:
+            self.assertEqual(obj["metadata"]["labels"][HARNESS.LABEL], "rr-unit")
+            if obj["kind"] == "Route":
+                self.assertNotIn("tls", obj["spec"])
+
+    def test_inline_and_external_are_separate_workloads(self):
+        for mode in ("inline", "external"):
+            with self.subTest(mode=mode):
+                objects = list(HARNESS.workload("test", configuration(mode=mode), "cert", "key"))
+                bulk = [o for o in objects if o["kind"] == "Route" and o["metadata"]["labels"]["workload"] == "bulk"]
+                self.assertEqual(len(bulk), 3)
+                secrets = [o for o in objects if o["kind"] == "Secret"]
+                if mode == "inline":
+                    self.assertFalse(secrets)
+                    self.assertTrue(all(r["spec"]["tls"]["certificate"] == "cert" for r in bulk))
+                else:
+                    self.assertEqual(len(secrets), 3)
+                    self.assertEqual({r["spec"]["tls"]["externalCertificate"]["name"] for r in bulk},
+                                     {s["metadata"]["name"] for s in secrets})
+                    self.assertTrue(all("certificate" not in r["spec"]["tls"] for r in bulk))
+
+    def test_router_is_scoped_and_never_uses_host_network(self):
+        config = configuration(node="worker-1")
+        arm = dict(namespace="rr-unit-baseline", deployment="rr-unit-baseline", image="example.test/router:base")
+        policy, deployment = HARNESS.infrastructure(arm, config)
+        self.assertEqual(deployment["metadata"]["name"], "rr-unit-baseline")
+        pod_spec = deployment["spec"]["template"]["spec"]
+        self.assertNotIn("hostNetwork", pod_spec)
+        self.assertEqual(pod_spec["nodeSelector"]["kubernetes.io/hostname"], "worker-1")
+        args = pod_spec["containers"][0]["args"]
+        self.assertIn("--namespace=rr-unit-baseline", args)
+        self.assertIn("--resync-interval=1800s", args)
+        self.assertIn("--vmodule=reflector=4", args)
+        self.assertNotIn("--v=4", args)
+        self.assertEqual(policy["spec"]["podSelector"]["matchLabels"], {"app": arm["deployment"]})
+
+    def test_render_is_offline_and_chunks_large_workloads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "render"
+            args = argparse.Namespace(**configuration(results_dir=str(root), count=201))
+            with mock.patch.object(HARNESS.subprocess, "run") as command:
+                config = HARNESS.render(args)
+            command.assert_not_called()
+            self.assertEqual(len(config["arms"]), 2)
+            namespaces = []
+            for arm in config["arms"]:
+                files = sorted((root / arm["name"]).glob("workload-*.json"))
+                self.assertEqual(len(files), 3)
+                objects = [obj for path in files for obj in json.loads(path.read_text())["items"]]
+                self.assertEqual(sum(o["kind"] == "Route" for o in objects), 202)
+                namespaces.append(objects[0]["metadata"]["name"])
+            self.assertNotEqual(*namespaces)
+            with self.assertRaisesRegex(RuntimeError, "must be empty"):
+                HARNESS.render(args)
+
+
+class EvidenceTests(unittest.TestCase):
+    """Avoid treating elapsed time, absent data, or default admission as proof."""
+
+    def test_admission_requires_test_router_and_current_host(self):
+        route = {"status": {"ingress": [{"routerName": "default", "host": "old",
+                                        "conditions": [{"type": "Admitted", "status": "True"}]}]}}
+        self.assertFalse(HARNESS.admitted(route))
+        route["status"]["ingress"].append({"routerName": "resync-test", "host": "new",
+                                            "conditions": [{"type": "Admitted", "status": "True"}]})
+        self.assertTrue(HARNESS.admitted(route, "new"))
+        self.assertFalse(HARNESS.admitted(route, "old"))
+
+    def test_only_route_reflector_markers_count(self):
+        log = '''2026-11-09T12:00:00Z I reflector.go:425] "Starting reflector" type="*v1.Route" reflector="factory.go:320"
+2026-11-09T12:00:00Z I reflector.go:425] "Starting reflector" type="*v1.Service" reflector="service.go:33"
+2026-11-09T12:30:00Z I reflector.go:527] "Forcing resync" reflector="service.go:33"
+2026-11-09T12:30:01Z I reflector.go:527] "Forcing resync" reflector="factory.go:320"
+2026-11-09T13:00:01Z I reflector.go:527] "Forcing resync" reflector="factory.go:320"
+'''
+        self.assertEqual([e["time"] for e in HARNESS.resyncs(log)],
+                         ["2026-11-09T12:30:01Z", "2026-11-09T13:00:01Z"])
+        self.assertEqual(HARNESS.resyncs(log.splitlines()[-1]), [])
+
+    def test_quoted_klogr_fields_and_nanoseconds(self):
+        log = '''2026-11-09T12:00:00.123456789Z "Starting reflector" "type"="*v1.Route" "reflector"="factory.go:320"
+2026-11-09T12:30:00.123456789Z "Forcing resync" "reflector"="factory.go:320"'''
+        self.assertEqual(len(HARNESS.resyncs(log)), 1)
+
+    def test_metrics_preserve_labels_and_unknown_values(self):
+        metrics = HARNESS.parse_metrics('''# HELP ignored
+process_cpu_seconds_total 2.5
+go_gc_duration_seconds{quantile="0.99"} 0.001
+rest_client_requests_total{code="200",method="GET"} 3
+haproxy_backend_connections_total{backend="bulk"} 99
+go_invalid NaN
+''')
+        self.assertEqual(len(metrics), 3)
+        self.assertEqual(metrics['go_gc_duration_seconds{quantile="0.99"}'], 0.001)
+
+    def test_counter_resets_and_missing_series_are_unknown(self):
+        def samples(*metrics):
+            return [{"metrics": m} for m in metrics]
+        self.assertEqual(HARNESS.metric_delta(samples({"n": 1}, {"n": 1}), "n"), 0)
+        self.assertIsNone(HARNESS.metric_delta(samples({"n": 1}, {}), "n"))
+        self.assertIsNone(HARNESS.metric_delta(samples({"n": 3}, {"n": 1}, {"n": 4}), "n"))
+        self.assertIsNone(HARNESS.counter_total(samples({}, {}), "rest_client_requests_total"))
+
+    def test_summary_separates_probe_reloads_and_marks_incomplete_arms(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = configuration(arms=[{"name": "baseline", "image": "base"}, {"name": "candidate", "image": "head"}])
+            HARNESS.write_json(root / "run.json", config)
+            for name in ("baseline", "candidate"):
+                (root / name).mkdir()
+            directory = root / "baseline"
+            for stamp, phase, cpu, reloads in ((0, "quiet", 0, 1), (5, "quiet", 2, 1), (10, "probes", 3, 5)):
+                HARNESS.append_json(directory / "samples.jsonl", {"epoch": stamp, "phase": phase,
+                                    "metrics": {"process_cpu_seconds_total": cpu, "template_router_reload_seconds_count": reloads}})
+            HARNESS.write_json(directory / "coverage.json", {"completed": True, "quiet_end_epoch": 5, "route_resyncs": [{"epoch": 4}]})
+            report = HARNESS.summarize(root)
+            self.assertEqual(report["arms"]["baseline"]["quiet_reload_delta"], 0)
+            self.assertEqual(report["arms"]["baseline"]["peak_sampled_router_cpu_cores"], 0.4)
+            self.assertIsNone(report["arms"]["baseline"]["peak_sampled_router_rss_bytes"])
+            self.assertFalse(report["arms"]["candidate"]["coverage"]["completed"])
+            self.assertIsNone(report["arms"]["candidate"]["quiet_reload_delta"])
+
+
+class SafetyTests(unittest.TestCase):
+    """Check context binding, deletion ownership, and failure propagation."""
+
+    def test_oc_passes_arguments_without_a_shell_and_propagates_failures(self):
+        with mock.patch.object(HARNESS.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "{}", "")
+            HARNESS.OC("test-context").run("get", "namespace", "literal;$(hostname)")
+            self.assertEqual(run.call_args.args[0], ["oc", "--context", "test-context", "--request-timeout=30s",
+                                                    "get", "namespace", "literal;$(hostname)"])
+            self.assertNotIn("shell", run.call_args.kwargs)
+            run.return_value = subprocess.CompletedProcess([], 1, "", "forbidden")
+            with self.assertRaisesRegex(RuntimeError, "forbidden"):
+                HARNESS.OC("test-context").get("pods")
+
+    def test_streams_have_no_short_request_deadline(self):
+        with mock.patch.object(HARNESS.subprocess, "Popen") as popen:
+            HARNESS.OC("test").spawn(["logs", "--follow"], mock.Mock(), mock.Mock())
+            self.assertIn("--request-timeout=0", popen.call_args.args[0])
+            self.assertNotIn("--request-timeout=30s", popen.call_args.args[0])
+
+    def test_external_field_pruning_is_not_accepted_as_an_external_workload(self):
+        oc = mock.Mock()
+        oc.run.return_value = json.dumps({"spec": {"tls": {"termination": "edge"}}})
+        with self.assertRaisesRegex(RuntimeError, "did not preserve"):
+            HARNESS.check_external_field(oc, {"namespace": "test"}, configuration())
+        oc.run.return_value = json.dumps({"spec": {"tls": {"externalCertificate": {"name": "feature-check"}}}})
+        HARNESS.check_external_field(oc, {"namespace": "test"}, configuration())
+
+    def test_stop_kills_and_reaps_an_unresponsive_child(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = [subprocess.TimeoutExpired("oc", 5), 0]
+        HARNESS.stop(process)
+        process.terminate.assert_called_once()
+        process.kill.assert_called_once()
+        self.assertEqual(process.wait.call_count, 2)
+
+    def test_cleanup_rejects_wrong_cluster_before_deleting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            HARNESS.write_json(root / "run.json", {"server": "https://original", "arms": []})
+            with mock.patch.object(HARNESS, "OC") as oc:
+                oc.return_value.server.return_value = "https://different"
+                with self.assertRaisesRegex(RuntimeError, "does not match"):
+                    HARNESS.cleanup(argparse.Namespace(context="test", results_dir=str(root)))
+                oc.return_value.run.assert_not_called()
+
+    def test_cleanup_rejects_unowned_resource(self):
+        oc = mock.Mock()
+        oc.run.return_value = json.dumps({"metadata": {"name": "test", "labels": {HARNESS.LABEL: "different-run"}}})
+        with self.assertRaisesRegex(RuntimeError, "not owned"):
+            HARNESS.cleanup_arm(oc, {"deployment": "test", "namespace": "test"}, configuration())
+        self.assertEqual(oc.run.call_count, 1)
+
+
+class MeasurementTests(unittest.TestCase):
+    """Exercise the observation loop without a cluster or real waiting."""
+
+    def measurement(self, directory, emit_markers):
+        config = configuration(count=1, settle_seconds=1, sample_seconds=1, tail_seconds=1,
+                               resync_seconds=4, probe_interval=1)
+        arm = dict(name="baseline", namespace="test", deployment="test", image="base")
+        HARNESS.write_json(directory / "router.json", {"items": []})
+        router_pod = {"metadata": {"uid": "pod-uid", "name": "test-pod"},
+                      "spec": {"nodeName": "worker"},
+                      "status": {"containerStatuses": [{"restartCount": 0, "imageID": "sha256:base",
+                                  "state": {"running": {"startedAt": "1970-01-01T00:16:40Z"}}}],
+                                 "conditions": [{"type": "Ready", "lastTransitionTime": "1970-01-01T00:16:40Z"}]}}
+        route = {"metadata": {"name": "bulk", "resourceVersion": "1"},
+                 "status": {"ingress": [{"routerName": "resync-test",
+                                          "conditions": [{"type": "Admitted", "status": "True"}]}]}}
+        oc = mock.Mock()
+        oc.get.side_effect = lambda kind, *args: {"items": [router_pod] if kind == "pods" else [route]}
+        clock = [1000]
+        children = []
+
+        def sleep(seconds):
+            clock[0] += seconds
+            path = directory / "router.log"
+            if path.exists() and emit_markers:
+                lines = ['1970-01-01T00:16:40Z "Starting reflector" type="*v1.Route" reflector="route.go:1"']
+                for stamp, iso in ((1004, "1970-01-01T00:16:44Z"), (1008, "1970-01-01T00:16:48Z")):
+                    if clock[0] >= stamp:
+                        lines.append(f'{iso} "Forcing resync" reflector="route.go:1"')
+                path.write_text("\n".join(lines))
+
+        def spawn(args, output, errors):
+            if args[0] == "port-forward":
+                output.write("Forwarding from 127.0.0.1:12345 -> 1936\n")
+                output.flush()
+            process = mock.Mock()
+            process.poll.return_value = None
+            children.append((process, output, errors))
+            return process
+
+        oc.spawn.side_effect = spawn
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.side_effect = lambda: (
+            f"process_cpu_seconds_total {clock[0] - 1000}\n"
+            "template_router_reload_seconds_count 1\n").encode()
+        probe = mock.Mock(side_effect=lambda *args: {"status_seconds": 0.1, "route_config_seconds": 0.2,
+                                                    "endpoint_config_seconds": 0.3, "started_epoch": clock[0]})
+        with mock.patch.object(HARNESS.time, "time", side_effect=lambda: clock[0]), \
+             mock.patch.object(HARNESS.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(HARNESS.time, "sleep", side_effect=sleep), \
+             mock.patch.object(HARNESS.urllib.request, "urlopen", return_value=response), \
+             mock.patch.object(HARNESS, "probe", probe), \
+             mock.patch("sys.stdout", new_callable=io.StringIO):
+            if emit_markers:
+                HARNESS.measure(oc, arm, config, directory)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "only 0 Route resyncs observed"):
+                    HARNESS.measure(oc, arm, config, directory)
+        for child, output, errors in children:
+            child.terminate.assert_called_once()
+            child.wait.assert_called_once()
+            self.assertTrue(output.closed)
+            self.assertTrue(errors.closed)
+        return probe
+
+    def test_two_observed_cycles_separate_quiet_and_probe_windows(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            probe = self.measurement(directory, True)
+            coverage = json.loads((directory / "coverage.json").read_text())
+            self.assertTrue(coverage["completed"])
+            self.assertEqual(len(coverage["route_resyncs"]), 2)
+            self.assertEqual(coverage["quiet_end_epoch"], 1005)
+            phases = {s["phase"] for s in HARNESS.json_lines(directory / "samples.jsonl")}
+            self.assertEqual(phases, {"quiet", "probes"})
+            self.assertGreater(probe.call_count, 0)
+            self.assertTrue((directory / "routes-quiet-end.json").exists())
+
+    def test_elapsed_time_without_markers_cannot_complete_coverage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            probe = self.measurement(directory, False)
+            self.assertFalse((directory / "coverage.json").exists())
+            probe.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
