@@ -1,0 +1,38 @@
+{
+  "built_at": "2026-11-09T20:09:02.024514+00:00",
+  "architecture": "amd64",
+  "os": "linux",
+  "runtime": "quay.io/btofel/router@sha256:2c7d2b406a6abcd91e96fe801c87a3ae31c11d010af7d9f89aba4ced36ad102c",
+  "runtime_haproxy": "2.8.5-aaba8d0",
+  "runtime_note": "Pinned runtime from the earlier PR 863 scale-test image; HAProxy 2.8.5. Stock OCP 4.22.17 runtime could not be pulled with currently available registry credentials.",
+  "go_version": "go version go1.26.0 darwin/arm64",
+  "build_environment": {
+    "CGO_ENABLED": "0",
+    "GOOS": "linux",
+    "GOARCH": "amd64",
+    "GOFLAGS": "-mod=vendor"
+  },
+  "build_flags": "go build -trimpath -ldflags \"-s -w -X github.com/openshift/router/pkg/version.commitFromGit=SOURCE_SHA -X github.com/openshift/router/pkg/version.gitTreeState=clean\" -o openshift-router ./cmd/openshift-router",
+  "candidate_checks": "make verify check passed",
+  "smoke_tests": [
+    "version subcommand matches source SHA",
+    "required router CLI flags available",
+    "HAProxy executable works with test-pod capabilities and no-new-privileges"
+  ],
+  "images": {
+    "baseline": {
+      "tag": "quay.io/btofel/router:pr881-baseline-498558a02-amd64-20261109T200902Z",
+      "source": "498558a02b2a43dc19eca7ba3526048d42f895c9",
+      "digest": "sha256:4ff817c3fa499b5a328a3275674f79ed5f8e4dc027c5c85ebfa1619c2dd47d2f",
+      "reference": "quay.io/btofel/router@sha256:4ff817c3fa499b5a328a3275674f79ed5f8e4dc027c5c85ebfa1619c2dd47d2f",
+      "anonymous_pull_verified": true
+    },
+    "candidate": {
+      "tag": "quay.io/btofel/router:pr881-candidate-d1d70aa9d-amd64-20261109T200902Z",
+      "source": "d1d70aa9de7c1a6d095da5db16edfdfd67bd1e08",
+      "digest": "sha256:ee29d4cf891fec0a1f43156cd5d6a6a67de7f53d36b51cce538572f5de438614",
+      "reference": "quay.io/btofel/router@sha256:ee29d4cf891fec0a1f43156cd5d6a6a67de7f53d36b51cce538572f5de438614",
+      "anonymous_pull_verified": true
+    }
+  }
+}

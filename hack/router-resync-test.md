@@ -28,6 +28,14 @@ release comparison. It does not isolate PR 881, because unrelated branch and
 dependency changes may be present in the candidate. The script does not build,
 push, or replace any images itself.
 
+The prepared image pair is recorded in `hack/router-resync-images.json`, including
+the immutable registry digests, source commits, compiler settings, and smoke
+checks. Both images were verified as anonymously pullable from `quay.io/btofel/router`.
+They share the pinned runtime from the earlier #863 scale-test image, with
+HAProxy 2.8.5; the stock 4.22.17 runtime requires registry access that was not
+available during preparation. This pair compares the PR's Go code changes on
+that shared runtime. It is not an exact reproduction of the stock payload image.
+
 ## Prepare manifests without a cluster
 
 Use an empty results directory. `render` never calls `oc`.
@@ -52,15 +60,15 @@ below are examples to fill in after the cluster and images are available.
 
 ```sh
 TEST_CONTEXT='YOUR_KUBEADMIN_CONTEXT'
-BASE_IMAGE='quay.io/YOUR_ACCOUNT/router@sha256:BASE_DIGEST'
-HEAD_IMAGE='quay.io/YOUR_ACCOUNT/router@sha256:HEAD_DIGEST'
+BASE_IMAGE='quay.io/btofel/router@sha256:4ff817c3fa499b5a328a3275674f79ed5f8e4dc027c5c85ebfa1619c2dd47d2f'
+HEAD_IMAGE='quay.io/btofel/router@sha256:ee29d4cf891fec0a1f43156cd5d6a6a67de7f53d36b51cce538572f5de438614'
 
 python3 hack/router-resync-test.py run \
   --context "$TEST_CONTEXT" \
   --baseline-image "$BASE_IMAGE" \
   --candidate-image "$HEAD_IMAGE" \
-  --baseline-source BASE_COMMIT_SHA \
-  --candidate-source HEAD_COMMIT_SHA \
+  --baseline-source 498558a02b2a43dc19eca7ba3526048d42f895c9 \
+  --candidate-source d1d70aa9de7c1a6d095da5db16edfdfd67bd1e08 \
   --mode plain --count 2000 \
   --results-dir /tmp/router-resync-plain-2000
 ```
