@@ -4,6 +4,7 @@
 import argparse
 import base64
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -155,6 +156,9 @@ def infrastructure(arm, config):
         "env": [{"name": "STATS_PORT", "value": "1936"},
                 {"name": "STATS_USERNAME", "value": "resync"},
                 {"name": "STATS_PASSWORD", "value": "resync-test"},
+                # Limit per-backend exporter series so frequent Go/process
+                # sampling does not primarily measure metrics serialization.
+                {"name": "ROUTER_METRICS_HAPROXY_EXPORTED", "value": "4"},
                 {"name": "ROUTER_SERVICE_HTTP_PORT", "value": "8080"},
                 {"name": "ROUTER_SERVICE_HTTPS_PORT", "value": "8443"}],
         "resources": {"requests": {"cpu": config["cpu_request"], "memory": config["memory_request"]},
@@ -191,6 +195,7 @@ def render(args):
     config.pop("function", None)
     config["run_id"] = datetime.datetime.now(datetime.timezone.utc).strftime("rr-%m%d%H%M%S") + f"-{os.getpid()}"
     config["results_dir"] = str(root)
+    config["harness_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     config["arms"] = [{"name": name, "image": config[f"{name}_image"],
                        "namespace": f"{config['run_id']}-{name}",
                        "deployment": f"{config['run_id']}-{name}"}
@@ -248,18 +253,56 @@ def field(line, name):
 
 
 def resyncs(log_text):
-    """Identify Route reflector resync starts rather than guessing from uptime."""
-    reflectors = {field(line, "reflector") for line in log_text.splitlines()
-                  if "Starting reflector" in line and field(line, "type") in ("*v1.Route", "v1.Route", "Route")}
-    events = []
+    """Identify resyncs conservatively when client-go reuses reflector names."""
+    reflectors = {}
     for line in log_text.splitlines():
-        if "Forcing resync" in line and field(line, "reflector") in reflectors - {None}:
+        if "Starting reflector" not in line:
+            continue
+        name, kind, period = field(line, "reflector"), field(line, "type"), field(line, "resyncPeriod")
+        if name and kind and period != "0s":
+            reflectors.setdefault(name, {})[kind] = period
+    route_names = {name for name, kinds in reflectors.items()
+                   if any(kind in ("*v1.Route", "v1.Route", "Route") for kind in kinds)}
+    markers = {name: [] for name in route_names}
+    for line in log_text.splitlines():
+        name = field(line, "reflector")
+        if "Forcing resync" in line and name in route_names:
             try:
                 timestamp = line.split()[0]
-                events.append({"time": timestamp, "epoch": epoch(timestamp)})
+                markers[name].append({"time": timestamp, "epoch": epoch(timestamp)})
             except (ValueError, IndexError):
                 continue
-    return events
+    events = []
+    for name, entries in markers.items():
+        kinds = reflectors[name]
+        if len(kinds) == 1:
+            events.extend(entries)
+            continue
+        # Recent client-go versions give several reflectors the same call-site
+        # name. Requiring one marker per active reflector in a short burst
+        # establishes a complete cycle without counting each marker as a Route
+        # resync. Skip incomplete groups, including initial ticks before every
+        # informer's handler has become eligible for its first resync.
+        periods = set(kinds.values())
+        if None in periods or len(periods) != 1:
+            raise RuntimeError("cannot distinguish shared reflector names with different or unknown resync periods")
+        duration = sum(float(number) * {"h": 3600, "m": 60, "s": 1}[unit]
+                       for number, unit in re.findall(r"(\d+(?:\.\d+)?)(h|m|s)", next(iter(periods))))
+        window = min(30, duration / 4)
+        if window <= 0:
+            raise RuntimeError("cannot identify a positive shared reflector resync period")
+        groups = []
+        for entry in entries:
+            if not groups or entry["epoch"] - groups[-1][0]["epoch"] > window:
+                groups.append([])
+            groups[-1].append(entry)
+        for group in groups:
+            if len(group) == len(kinds):
+                events.append({**group[-1], "first_marker_epoch": group[0]["epoch"],
+                               "last_marker_epoch": group[-1]["epoch"],
+                               "marker_count": len(group), "reflector_types": sorted(kinds),
+                               "evidence": "complete shared-name reflector group"})
+    return sorted(events, key=lambda event: event["epoch"])
 
 
 def wait_until(predicate, timeout, description, interval=1):
@@ -345,6 +388,17 @@ def snapshot_routes(oc, arm, destination):
     write_json(destination, oc.get("routes", "-n", arm["namespace"], "-l", "workload=bulk"))
 
 
+def snapshot_cgroup(oc, pod_name, destination):
+    """Record container CPU usage/throttling when cgroup v2 exposes it."""
+    try:
+        body = oc.run("exec", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--",
+                      "cat", "/sys/fs/cgroup/cpu.stat")
+        values = {name: int(value) for name, value in (line.split() for line in body.splitlines())}
+        write_json(destination, {"time": utc(), "cpu_stat": values})
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        write_json(destination, {"time": utc(), "cpu_stat": None, "error": str(error)})
+
+
 def check_external_field(oc, arm, config):
     """Reject API servers that silently prune the feature-gated field."""
     test_route = route("feature-check", arm["namespace"], config["run_id"], "bulk", "external")
@@ -374,7 +428,10 @@ def probe(oc, arm, pod_name, sequence, timeout):
                 return False
             raise
 
-    wait_until(lambda: configured(host, "/var/lib/haproxy/conf/os_http_be.map"), timeout, "probe host map", 0.5)
+    # HAProxy's host maps contain Go regexp.QuoteMeta output, so dots in
+    # these DNS hostnames are escaped rather than stored as literal dots.
+    map_host = host.replace(".", "\\.")
+    wait_until(lambda: configured(map_host, "/var/lib/haproxy/conf/os_http_be.map"), timeout, "probe host map", 0.5)
     route_seconds = time.time() - started
     endpoint_start = time.time()
     oc.run("patch", "endpointslice", "probe", "-n", namespace, "--type=merge", "-p",
@@ -424,6 +481,7 @@ def measure(oc, arm, config, directory):
         request = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers={
             "Authorization": "Basic " + base64.b64encode(b"resync:resync-test").decode()})
         snapshot_routes(oc, arm, directory / "routes-before.json")
+        snapshot_cgroup(oc, pod_name, directory / "cgroup-before.json")
         observation_start = time.time()
         write_json(directory / "observation.json", {"started_epoch": observation_start, "time": utc()})
         deadline = observation_start + config["resync_seconds"] * (config["cycles"] + 1) + config["tail_seconds"] + 300
@@ -447,6 +505,7 @@ def measure(oc, arm, config, directory):
             if events and quiet_end is None and now >= events[0]["epoch"] + config["tail_seconds"]:
                 quiet_end = now
                 snapshot_routes(oc, arm, directory / "routes-quiet-end.json")
+                snapshot_cgroup(oc, pod_name, directory / "cgroup-quiet-end.json")
             if phase == "probes" and now - last_probe >= config["probe_interval"]:
                 sequence += 1
                 append_json(directory / "probes.jsonl", probe(oc, arm, pod_name, sequence, config["probe_timeout"]))
@@ -463,6 +522,7 @@ def measure(oc, arm, config, directory):
                 raise RuntimeError(f"only {len(events)} Route resyncs observed before timeout; no timing-based pass is inferred")
             time.sleep(max(0, config["sample_seconds"] - (time.monotonic() - tick)))
         snapshot_routes(oc, arm, directory / "routes-after.json")
+        snapshot_cgroup(oc, pod_name, directory / "cgroup-after.json")
         final_routes = json.loads((directory / "routes-after.json").read_text())["items"]
         if len(final_routes) != config["count"] or not all(admitted(r) for r in final_routes):
             raise RuntimeError("bulk routes disappeared or lost admission during measurement")
@@ -516,6 +576,14 @@ def summarize(root):
             versions = {r["metadata"]["name"]: r["metadata"]["resourceVersion"] for r in json.loads(before.read_text())["items"]}
             changes = sum(versions.get(r["metadata"]["name"]) != r["metadata"]["resourceVersion"]
                           for r in json.loads(after.read_text())["items"])
+        cgroup_delta = None
+        cgroup_before, cgroup_after = directory / "cgroup-before.json", directory / "cgroup-quiet-end.json"
+        if cgroup_before.exists() and cgroup_after.exists():
+            a = json.loads(cgroup_before.read_text())["cpu_stat"]
+            b = json.loads(cgroup_after.read_text())["cpu_stat"]
+            if a is not None and b is not None:
+                cgroup_delta = {name: b[name] - a[name] for name in ("usage_usec", "nr_throttled", "throttled_usec")
+                                if name in a and name in b and b[name] >= a[name]}
         report["arms"][arm["name"]] = {
             "image": arm["image"], "coverage": coverage,
             "startup": json.loads((directory / "startup.json").read_text()) if (directory / "startup.json").exists() else None,
@@ -526,6 +594,8 @@ def summarize(root):
             "quiet_reload_delta": metric_delta(quiet, "template_router_reload_seconds_count"),
             "quiet_gc_cycles": metric_delta(quiet, "go_gc_duration_seconds_count"),
             "quiet_gc_pause_seconds": metric_delta(quiet, "go_gc_duration_seconds_sum"),
+            "quiet_allocation_bytes": metric_delta(quiet, "go_memstats_alloc_bytes_total"),
+            "quiet_container_cpu_stat_delta": cgroup_delta,
             "quiet_router_rest_client_requests": counter_total(quiet, "rest_client_requests_total"),
             "bulk_route_versions_changed_in_quiet_window": changes,
             "probe_count": len(probes),

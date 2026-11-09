@@ -70,6 +70,8 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("--resync-interval=1800s", args)
         self.assertIn("--vmodule=reflector=4", args)
         self.assertNotIn("--v=4", args)
+        env = {item["name"]: item["value"] for item in pod_spec["containers"][0]["env"]}
+        self.assertEqual(env["ROUTER_METRICS_HAPROXY_EXPORTED"], "4")
         self.assertEqual(policy["spec"]["podSelector"]["matchLabels"], {"app": arm["deployment"]})
 
     def test_render_is_offline_and_chunks_large_workloads(self):
@@ -120,6 +122,24 @@ class EvidenceTests(unittest.TestCase):
 2026-11-09T12:30:00.123456789Z "Forcing resync" "reflector"="factory.go:320"'''
         self.assertEqual(len(HARNESS.resyncs(log)), 1)
 
+    def test_shared_client_go_reflector_names_require_complete_groups(self):
+        starts = '\n'.join(f'2026-11-09T12:00:00Z "Starting reflector" type="*v1.{kind}" resyncPeriod="30s" reflector="reflector.go:343"'
+                           for kind in ("Service", "Route", "EndpointSlice"))
+        starts += '\n2026-11-09T12:00:01Z "Starting reflector" type="*v1.Secret" resyncPeriod="0s" reflector="reflector.go:343"'
+        incomplete = '\n'.join(f'2026-11-09T12:00:30.{i}Z "Forcing resync" reflector="reflector.go:343"' for i in range(2))
+        self.assertEqual(HARNESS.resyncs(starts + '\n' + incomplete), [])
+        complete = '\n'.join(f'2026-11-09T12:01:00.{i}Z "Forcing resync" reflector="reflector.go:343"' for i in range(3))
+        events = HARNESS.resyncs(starts + '\n' + incomplete + '\n' + complete)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["marker_count"], 3)
+        self.assertIn("*v1.Route", events[0]["reflector_types"])
+
+    def test_different_shared_periods_are_ambiguous(self):
+        log = '''2026-11-09T12:00:00Z "Starting reflector" type="*v1.Route" resyncPeriod="30m" reflector="shared"
+2026-11-09T12:00:00Z "Starting reflector" type="*v1.Service" resyncPeriod="30s" reflector="shared"'''
+        with self.assertRaisesRegex(RuntimeError, "cannot distinguish"):
+            HARNESS.resyncs(log)
+
     def test_metrics_preserve_labels_and_unknown_values(self):
         metrics = HARNESS.parse_metrics('''# HELP ignored
 process_cpu_seconds_total 2.5
@@ -138,6 +158,37 @@ go_invalid NaN
         self.assertIsNone(HARNESS.metric_delta(samples({"n": 1}, {}), "n"))
         self.assertIsNone(HARNESS.metric_delta(samples({"n": 3}, {"n": 1}, {"n": 4}), "n"))
         self.assertIsNone(HARNESS.counter_total(samples({}, {}), "rest_client_requests_total"))
+
+    def test_cgroup_data_and_unavailable_data_are_distinct(self):
+        oc = mock.Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cpu.json"
+            oc.run.return_value = 'usage_usec 100\nnr_throttled 2\nthrottled_usec 30\n'
+            HARNESS.snapshot_cgroup(oc, "test-pod", path)
+            self.assertEqual(json.loads(path.read_text())["cpu_stat"]["nr_throttled"], 2)
+            oc.run.side_effect = RuntimeError("not available")
+            HARNESS.snapshot_cgroup(oc, "test-pod", path)
+            self.assertIsNone(json.loads(path.read_text())["cpu_stat"])
+
+    def test_probe_reads_regexp_escaped_host_map_entries(self):
+        oc = mock.Mock()
+        oc.get.return_value = {"status": {"ingress": [{"routerName": "resync-test",
+            "host": "probe-1.test.example.test", "conditions": [{"type": "Admitted", "status": "True"}]}]}}
+        host_map = r'^probe-1\.test\.example\.test\.?(:[0-9]+)?(/.*)?$ be_http:test:probe'
+        config = 'server probe 192.0.2.11:8080 weight 256'
+
+        def run(*args, **kwargs):
+            if args[0] == "exec":
+                value, filename = args[-2:]
+                body = host_map if filename.endswith("os_http_be.map") else config
+                if value not in body:
+                    raise RuntimeError("command terminated with exit code 1")
+            return ""
+
+        oc.run.side_effect = run
+        with mock.patch.object(HARNESS, "wait_until", side_effect=lambda predicate, *args: self.assertTrue(predicate())):
+            result = HARNESS.probe(oc, {"namespace": "test"}, "pod", 1, 10)
+        self.assertEqual(result["sequence"], 1)
 
     def test_summary_separates_probe_reloads_and_marks_incomplete_arms(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -231,6 +282,7 @@ class MeasurementTests(unittest.TestCase):
                  "status": {"ingress": [{"routerName": "resync-test",
                                           "conditions": [{"type": "Admitted", "status": "True"}]}]}}
         oc = mock.Mock()
+        oc.run.return_value = "usage_usec 100\nnr_throttled 0\nthrottled_usec 0\n"
         oc.get.side_effect = lambda kind, *args: {"items": [router_pod] if kind == "pods" else [route]}
         clock = [1000]
         children = []

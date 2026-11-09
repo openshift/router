@@ -3,7 +3,11 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has offline unit coverage. Its first live cluster run is still pending.
+The harness has 22 offline tests. A 20-route plain comparison completed on OCP
+4.22.17 with 15-second diagnostic resyncs: both images completed two observed
+cycles, kept the quiet window free of reloads and bulk Route version changes,
+and passed hostname and endpoint-configuration probes. Scale measurements at the
+default interval remain separate from this smoke result.
 
 Each invocation compares two images sequentially for one route count and one
 workload type. Both standalone routers use the existing
@@ -89,10 +93,16 @@ error if unavailable. It never changes the cluster FeatureGate configuration.
 Plain and inline workloads do not need this field.
 
 The default measurement lasts through **two observed 30-minute Route informer
-resyncs plus a 60-second tail** per image, roughly two hours for the pair after
+resyncs plus a 60-second tail** per image. Initial ticks can precede informer
+handler eligibility, so allow roughly two to three hours for the pair after
 setup. Reflection logs identify resync starts using `--vmodule=reflector=4`;
 per-route debug logging stays off. The harness fails if markers cannot be
 identified, rather than assuming elapsed time proves a resync happened.
+When client-go gives multiple reflectors the same log name, only complete
+groups with one marker per active reflector count as a cycle. Partial initial
+groups are skipped, and differing periods under one name are rejected as
+ambiguous. This avoids counting Service and EndpointSlice markers as additional
+Route cycles.
 Markers establish that replay started; they do not prove every downstream
 handler finished at the marker timestamp.
 
@@ -138,8 +148,13 @@ Artifacts include:
 - Timestamped Go process CPU, resident memory, GC counts/pause time, config-write
   and reload metrics in `samples.jsonl`. The summary's CPU peak is an interval
   average at the sampling resolution, and refers to the Go router process,
-  excluding separate HAProxy processes. It does not report container CPU
-  throttling or prove that short spikes were absent.
+  excluding separate HAProxy processes. It does not prove that short spikes
+  were absent. Cgroup v2 `cpu.stat` snapshots separately record container CPU
+  usage and throttling across the quiet window when the node exposes them;
+  unavailable data remains unknown rather than zero.
+  Both routers limit per-backend HAProxy exporter series to the current-sessions
+  column (`ROUTER_METRICS_HAPROXY_EXPORTED=4`), keeping frequent Go/process
+  measurements from primarily benchmarking serialization of full HAProxy metrics.
 - Client API request counters if the image exports them. Missing counters are
   reported as `null`, not zero API traffic. Establishing API traffic beyond those
   counters requires separate cluster audit/monitoring analysis.
