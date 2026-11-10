@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -505,7 +507,9 @@ def probe(oc, arm, pod_name, sequence, timeout):
         address = "192.0.2.10" if "192.0.2.11" in addresses else "192.0.2.11"
         started = time.time()
         result["started_epoch"] = started
+        result["route_patch_sent_epoch"] = started
         run("patch", "route", "probe", "-n", namespace, "--type=merge", "-p", json.dumps({"spec": {"host": host}}))
+        result["route_patch_ack_epoch"] = time.time()
         # Status can be suppressed while configuration still converges. The
         # separate status worker preserves both observations independently.
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -539,6 +543,110 @@ def probe(oc, arm, pod_name, sequence, timeout):
             result["snapshot_error"] = str(error)
     result["time"] = utc()
     return result
+
+
+def served_certificate(oc, arm, pod_name, cert, timeout, directory):
+    """Check the public certificate actually served for the external route's SNI."""
+    stamp = time.time_ns()
+    path = directory / f"tls-forward-{stamp}.log"
+    process = None
+    with path.open("w") as output, path.with_suffix(".stderr").open("w") as errors:
+        try:
+            process = oc.spawn(["port-forward", "--address=127.0.0.1", "-n", ROUTER_NAMESPACE,
+                                "pod/" + pod_name, ":8443"], output, errors)
+            def listening():
+                if process.poll() is not None:
+                    raise ProbeTransportUnavailable("TLS port-forward exited before listening")
+                return re.search(r"Forwarding from 127\.0\.0\.1:(\d+)", path.read_text())
+            try:
+                wait_until(listening, min(timeout, 30), "TLS port forward", 0.1)
+            except ObservationTimeout as error:
+                raise ProbeTransportUnavailable("TLS port-forward never became ready") from error
+            match = listening()
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            # These are generated self-signed fixtures. Compare the exact
+            # public DER certificate instead of using a public trust store.
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            expected = ssl.PEM_cert_to_DER_cert(cert)
+            def matches():
+                try:
+                    with socket.create_connection(("127.0.0.1", int(match[1])), timeout=2) as connection:
+                        with context.wrap_socket(connection, server_hostname=f"r-000000.{arm['namespace']}.example.test") as tls:
+                            return tls.getpeercert(binary_form=True) == expected
+                except (OSError, ssl.SSLError):
+                    return False
+            wait_until(matches, timeout, "rotated certificate served by HAProxy", 0.25)
+        finally:
+            stop(process)
+
+
+def certificate_probe(oc, arm, pod_name, cert, key, timeout, directory):
+    """Rotate one external Secret and observe its public certificate on disk."""
+    result = {"transport_errors": [], "certificate_config_seconds": None,
+              "certificate_served_seconds": None, "failed_stages": []}
+    started = time.time()
+    result["patch_sent_epoch"] = started
+    # Match a public signature line, never the private key, in the router's
+    # generated PEM. Distinct generated certificates have distinct signatures.
+    token = cert.strip().splitlines()[-2]
+    filename = f"/var/lib/haproxy/router/certs/{arm['namespace']}:r-000000.pem"
+    def request(*args):
+        return probe_request(lambda: oc.run(*args), " ".join(args[:2]), result["transport_errors"])
+    def configured():
+        try:
+            request("exec", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--",
+                    "grep", "-F", "-q", "--", token, filename)
+            return True
+        except RuntimeError as error:
+            if "exit code 1" in str(error):
+                return False
+            raise
+    try:
+        request("patch", "secret", "r-000000", "-n", arm["namespace"], "--type=merge", "-p",
+                json.dumps({"data": {"tls.crt": base64.b64encode(cert.encode()).decode(),
+                                     "tls.key": base64.b64encode(key.encode()).decode()}}))
+        result["patch_ack_epoch"] = time.time()
+        try:
+            wait_until(configured, timeout, "rotated external certificate in router PEM", 0.25)
+            result["certificate_config_seconds"] = time.time() - started
+        except ObservationTimeout:
+            result.update(failed_stages=["certificate_config_seconds"], timeout_seconds=timeout)
+        served_certificate(oc, arm, pod_name, cert, timeout, directory)
+        result["certificate_served_seconds"] = time.time() - started
+    except ObservationTimeout:
+        result.update(timeout_seconds=timeout)
+    except ProbeTransportUnavailable as error:
+        result.update(transport_error=str(error))
+    result["failed_stages"] = [stage for stage in ("certificate_config_seconds", "certificate_served_seconds")
+                               if result[stage] is None]
+    result["time"] = utc()
+    return result
+
+
+def scheduled_probe(oc, arm, pod_name, sequence, timeout, target, root, external):
+    """Send route and certificate changes near a predicted refresh start."""
+    time.sleep(max(0, target - time.time()))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        route_result = executor.submit(probe, oc, arm, pod_name, sequence, timeout)
+        certificate_result = None
+        if external:
+            stem = "tls-rotation" if sequence % 2 else "tls"
+            cert, key = (root / f"{stem}.crt").read_text(), (root / f"{stem}.key").read_text()
+            certificate_result = executor.submit(certificate_probe, oc, arm, pod_name, cert, key, timeout, root / arm["name"])
+        result = route_result.result()
+        result["scheduled_epoch"] = target
+        if certificate_result is not None:
+            result["certificate_change"] = certificate_result.result()
+    return result
+
+
+def next_refresh_target(events, seconds, scheduled, now):
+    """Select each future predicted group once, skipping already missed targets."""
+    if not events:
+        return None
+    target = events[-1].get("first_marker_epoch", events[-1]["epoch"]) + seconds
+    return target if target > now and target not in scheduled else None
 
 
 def reconnect_streams(oc, processes, commands, streams, directory, port, restarts):
@@ -674,6 +782,7 @@ def measure(oc, arm, config, directory):
         sample_times = []
         excluded_groups = set()
         extended_deadline = False
+        scheduled_targets = set()
         while True:
             tick = time.monotonic()
             if time.time() > deadline:
@@ -726,8 +835,18 @@ def measure(oc, arm, config, directory):
                 last_probe = now
             covered = len(events) >= config["cycles"] and now >= events[-1]["epoch"] + config["tail_seconds"]
             if phase == "probes" and pending_probe is None and not covered and now - last_probe >= config["probe_interval"]:
-                sequence += 1
-                pending_probe = probe_executor.submit(probe, oc, arm, pod_name, sequence, config["probe_timeout"])
+                if config.get("probe_at_resync"):
+                    target = next_refresh_target(events, config["resync_seconds"], scheduled_targets, now)
+                    if target is not None:
+                        scheduled_targets.add(target)
+                        sequence += 1
+                        pending_probe = probe_executor.submit(scheduled_probe, oc, arm, pod_name, sequence,
+                            config["probe_timeout"], target, directory.parent, config["mode"] == "external")
+                        append_json(directory / "probe-schedule.jsonl", {"time": utc(), "target_epoch": target,
+                                    "sequence": sequence, "basis_event": events[-1]})
+                else:
+                    sequence += 1
+                    pending_probe = probe_executor.submit(probe, oc, arm, pod_name, sequence, config["probe_timeout"])
             if now - last_heartbeat >= 60:
                 progress(directory, "observing", resyncs=len(events), required=config["cycles"], measurement_phase=phase)
                 print(f"{utc()} {arm['name']}: {len(events)}/{config['cycles']} observed Route resyncs; phase={phase}", flush=True)
@@ -827,6 +946,8 @@ def summarize(root):
             "bulk_route_versions_changed_in_quiet_window": changes,
             "probe_count": len(probes),
             "failed_probe_count": sum(bool(p.get("failed_stages")) for p in probes),
+            "certificate_probe_count": sum("certificate_change" in p for p in probes),
+            "failed_certificate_probe_count": sum(bool(p.get("certificate_change", {}).get("failed_stages")) for p in probes),
             "probe_transport_error_count": sum(len(p.get("transport_errors", [])) for p in probes),
             "observer_reconnections": len(json_lines(directory / "stream-restarts.jsonl")),
             "observer_startup_failures": len(json_lines(directory / "stream-startup-failures.jsonl")),
@@ -970,6 +1091,9 @@ def resume(args):
                   source_harness_sha256=config.get("harness_sha256"),
                   harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                   resume_existing_pods={}, reused_completed_arms=[], reused_quiet_windows={})
+    for filename in ("tls.crt", "tls.key", "tls-rotation.crt", "tls-rotation.key"):
+        if (source / filename).exists():
+            shutil.copy2(source / filename, root / filename)
     for arm in config["arms"]:
         previous, destination = source / arm["name"], root / arm["name"]
         coverage = previous / "coverage.json"
@@ -1030,6 +1154,8 @@ def main(argv=None):
         sub.add_argument("--settle-seconds", type=positive, default=30)
         sub.add_argument("--tail-seconds", type=positive, default=60)
         sub.add_argument("--probe-interval", type=int, default=30, help="seconds; 0 disables change probes")
+        sub.add_argument("--probe-at-resync", action="store_true",
+                         help="schedule changes at the next refresh predicted from a complete observed group")
         sub.add_argument("--probe-timeout", type=positive, default=120)
         sub.add_argument("--startup-timeout", type=positive, default=1200)
         sub.add_argument("--arch", default="amd64", choices=("amd64", "arm64"))
@@ -1060,6 +1186,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if getattr(args, "probe_interval", 0) < 0:
         parser.error("--probe-interval must be nonnegative")
+    if getattr(args, "probe_at_resync", False) and (args.cycles < 2 or args.probe_interval == 0):
+        parser.error("--probe-at-resync requires at least two cycles and enabled probes")
     if getattr(args, "command", None) in ("render", "run"):
         for image in (args.baseline_image, args.candidate_image):
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./:@_-]*", image):

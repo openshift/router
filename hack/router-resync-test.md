@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 49 offline tests. A 20-route plain comparison completed on OCP
+The harness has 56 offline tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -84,8 +84,8 @@ External mode uses distinct Secrets with namespace-wide Secret RBAC, matching
 the unrestricted informer topology of the earlier scale test. Certificates
 contain the same RSA-2048 keypair across both arms and all routes, so the test
 varies Secret cardinality without introducing certificate-content differences.
-It does not cover restricted per-Secret informer RBAC or certificate lifecycle
-correctness; those need separate #863-style rotation/deletion/revocation tests.
+It does not cover restricted per-Secret informer RBAC, deletion or revocation.
+Generated certificates include wildcard subject names for both workload namespaces.
 
 The externalCertificate API field must already be enabled on the cluster.
 The script verifies this with a server-side dry run and fails with the API
@@ -117,6 +117,25 @@ Probe changes intentionally cause status writes and HAProxy reloads; their
 measurements are separated from the first quiet window. `--probe-interval 0`
 disables them for a fully quiet run. `--cycles 1 --probe-interval 0` is useful
 for a shorter quiet-only run.
+
+For a faster diagnostic comparison, use `--resync-seconds 60 --cycles 3
+--sample-seconds 1 --tail-seconds 10 --probe-at-resync --probe-interval 1`.
+The first complete observed refresh remains unchanged. Later changes are
+scheduled at the next refresh predicted from a complete group's first marker.
+`probe-schedule.jsonl` records predictions; `probes.jsonl` records actual patch
+send/acknowledgement times. Inspect their offsets from the actual markers:
+scheduling near a start does not itself prove overlap with downstream work.
+A delayed probe can miss the following target; no change is silently backdated.
+
+In external mode this option also rotates the first route's Secret between two
+certificates. It checks the public certificate in the generated PEM and the
+exact public certificate served by HAProxy for that route's SNI over a temporary
+local port forward. Private keys are never read back from the router or printed.
+Certificate failures and transport loss are recorded separately from the plain
+route probe. These are TLS handshakes, not backend HTTP requests or a full
+certificate lifecycle/RBAC test. Changing the refresh interval also changes
+the router's status-contention tracker timeout, so accelerated results must
+remain separate from evidence collected at the production default interval.
 
 Probes run one at a time in a background worker, so a delayed status update does
 not block metrics or resync observation. Status and configuration convergence are

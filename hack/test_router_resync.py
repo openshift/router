@@ -138,6 +138,93 @@ class ManifestTests(unittest.TestCase):
 class EvidenceTests(unittest.TestCase):
     """Avoid treating elapsed time, absent data, or default admission as proof."""
 
+    def test_refresh_probe_targets_skip_missed_and_previously_scheduled_groups(self):
+        events = [{"epoch": 100.4, "first_marker_epoch": 100}]
+        self.assertEqual(HARNESS.next_refresh_target(events, 60, set(), 120), 160)
+        self.assertIsNone(HARNESS.next_refresh_target(events, 60, {160}, 120))
+        self.assertIsNone(HARNESS.next_refresh_target(events, 60, set(), 161))
+        self.assertIsNone(HARNESS.next_refresh_target([], 60, set(), 120))
+
+    def test_certificate_rotation_checks_public_pem_and_served_certificate(self):
+        oc = mock.Mock()
+        cert = "-----BEGIN CERTIFICATE-----\npublic-signature\n-----END CERTIFICATE-----\n"
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(HARNESS, "wait_until", side_effect=lambda p, *a: self.assertTrue(p())), \
+                mock.patch.object(HARNESS, "served_certificate") as served:
+            result = HARNESS.certificate_probe(oc, {"namespace": "test"}, "pod", cert, "private-fixture", 10, Path(temporary))
+        patch, check = oc.run.call_args_list
+        self.assertEqual(patch.args[:3], ("patch", "secret", "r-000000"))
+        self.assertEqual(check.args[-2:], ("public-signature", "/var/lib/haproxy/router/certs/test:r-000000.pem"))
+        self.assertNotIn("private-fixture", str(check))
+        served.assert_called_once()
+        self.assertFalse(result["failed_stages"])
+        self.assertGreaterEqual(result["patch_ack_epoch"], result["patch_sent_epoch"])
+
+    def test_certificate_file_timeout_does_not_skip_live_tls_check(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(HARNESS, "wait_until", side_effect=HARNESS.ObservationTimeout("file stale")), \
+                mock.patch.object(HARNESS, "served_certificate") as served:
+            result = HARNESS.certificate_probe(mock.Mock(), {"namespace": "test"}, "pod",
+                "header\nsignature\nfooter", "key", 10, Path(temporary))
+        served.assert_called_once()
+        self.assertEqual(result["failed_stages"], ["certificate_config_seconds"])
+        self.assertIsNotNone(result["certificate_served_seconds"])
+
+    def test_certificate_transport_failure_is_distinct_from_convergence_timeout(self):
+        oc = mock.Mock()
+        oc.run.side_effect = HARNESS.ProbeTransportUnavailable("forward unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            result = HARNESS.certificate_probe(oc, {"namespace": "test"}, "pod",
+                "header\nsignature\nfooter", "key", 10, Path(temporary))
+        self.assertIn("transport_error", result)
+        self.assertNotIn("timeout_seconds", result)
+        self.assertEqual(len(result["failed_stages"]), 2)
+
+    def test_scheduled_probe_rotates_then_restores_fixture_on_following_cycle(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("tls", "tls-rotation"):
+                (root / (name + ".crt")).write_text(name + "-cert")
+                (root / (name + ".key")).write_text(name + "-key")
+            with mock.patch.object(HARNESS, "probe", return_value={}), \
+                    mock.patch.object(HARNESS, "certificate_probe", return_value={}) as certificate, \
+                    mock.patch.object(HARNESS.time, "sleep"):
+                for sequence, expected in ((1, "tls-rotation-cert"), (2, "tls-cert")):
+                    result = HARNESS.scheduled_probe(mock.Mock(), {"name": "baseline", "namespace": "test"},
+                        "pod", sequence, 10, 100, root, True)
+                    self.assertEqual(certificate.call_args.args[3], expected)
+                    self.assertEqual(result["scheduled_epoch"], 100)
+
+    def test_live_tls_check_requires_exact_public_certificate_for_route_sni(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            process = mock.Mock()
+            process.poll.return_value = None
+            oc = mock.Mock()
+            def spawn(command, output, errors):
+                output.write("Forwarding from 127.0.0.1:12345 -> 8443\n")
+                output.flush()
+                return process
+            oc.spawn.side_effect = spawn
+            connection = mock.MagicMock()
+            context = mock.MagicMock()
+            tls = context.wrap_socket.return_value.__enter__.return_value
+            tls.getpeercert.return_value = b"new-certificate"
+            with mock.patch.object(HARNESS.socket, "create_connection", return_value=connection), \
+                    mock.patch.object(HARNESS.ssl, "SSLContext", return_value=context), \
+                    mock.patch.object(HARNESS.ssl, "PEM_cert_to_DER_cert", return_value=b"new-certificate"), \
+                    mock.patch.object(HARNESS, "stop") as stopped:
+                HARNESS.served_certificate(oc, {"namespace": "test"}, "pod", "public-cert", 1, root)
+            self.assertEqual(context.wrap_socket.call_args.kwargs["server_hostname"], "r-000000.test.example.test")
+            stopped.assert_called_once_with(process)
+            tls.getpeercert.return_value = b"old-certificate"
+            with mock.patch.object(HARNESS.socket, "create_connection", return_value=connection), \
+                    mock.patch.object(HARNESS.ssl, "SSLContext", return_value=context), \
+                    mock.patch.object(HARNESS.ssl, "PEM_cert_to_DER_cert", return_value=b"new-certificate"), \
+                    mock.patch.object(HARNESS, "stop"):
+                with self.assertRaises(HARNESS.ObservationTimeout):
+                    HARNESS.served_certificate(oc, {"namespace": "test"}, "pod", "public-cert", 0.01, root)
+
     def test_admission_requires_test_router_and_current_host(self):
         route = {"status": {"ingress": [{"routerName": "default", "host": "old",
                                         "conditions": [{"type": "Admitted", "status": "True"}]}]}}
