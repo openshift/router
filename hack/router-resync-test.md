@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 29 offline tests. A 20-route plain comparison completed on OCP
+The harness has 30 offline tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -123,6 +123,9 @@ Other controls:
 - `--cpu-request`, `--cpu-limit`, `--memory-request`, and `--memory-limit` control
   identical pod resources. Defaults are 500m/2 CPU and 512Mi/2Gi memory.
 - `--sample-seconds 1` gives finer CPU/GC sampling than the default five seconds.
+- `--apply-workers 4` creates independent workload batches concurrently after
+  the setup batch completes. The default is one worker. Both images use the
+  same setting; creation finishes before their measurement windows start.
 - `--resync-seconds 60` can exercise harness plumbing quickly, using, for example,
   `--count 20 --settle-seconds 5 --tail-seconds 10 --probe-interval 5`.
   Shortening resync also changes contention-tracker timing. Such runs are

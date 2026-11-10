@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import hashlib
 import json
@@ -636,7 +637,8 @@ def summarize(root):
         directory = root / arm["name"]
         samples, probes = json_lines(directory / "samples.jsonl"), json_lines(directory / "probes.jsonl")
         coverage = json.loads((directory / "coverage.json").read_text()) if (directory / "coverage.json").exists() else {"completed": False}
-        quiet = [s for s in samples if s["epoch"] <= (coverage.get("quiet_end_epoch") or float("inf"))]
+        quiet_end = coverage.get("quiet_end_epoch")
+        quiet = [s for s in samples if s["epoch"] <= quiet_end] if quiet_end is not None else [s for s in samples if s["phase"] == "quiet"]
         cores = [(b["metrics"]["process_cpu_seconds_total"] - a["metrics"]["process_cpu_seconds_total"]) / (b["epoch"] - a["epoch"])
                  for a, b in zip(samples, samples[1:]) if b["epoch"] > a["epoch"]
                  and b["metrics"].get("process_cpu_seconds_total", -1) >= a["metrics"].get("process_cpu_seconds_total", 0)]
@@ -678,6 +680,30 @@ def summarize(root):
     return report
 
 
+def apply_workload(oc, files, directory, workers):
+    """Apply setup first, then independent batches with bounded concurrency."""
+    def applied(count):
+        progress(directory, "creating_workload", batches_applied=count, batches_total=len(files), apply_workers=workers)
+        if count == 1 or count % 10 == 0 or count == len(files):
+            print(f"{utc()} {directory.name}: applied workload batch {count}/{len(files)}", flush=True)
+
+    oc.apply(json.loads(files[0].read_text())["items"])
+    applied(1)
+    if workers == 1:
+        for count, path in enumerate(files[1:], 2):
+            oc.apply(json.loads(path.read_text())["items"])
+            applied(count)
+        return
+    executor = ThreadPoolExecutor(max_workers=workers)
+    try:
+        pending = [executor.submit(oc.apply, json.loads(path.read_text())["items"]) for path in files[1:]]
+        for count, future in enumerate(as_completed(pending), 2):
+            future.result()
+            applied(count)
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
 def execute_run(oc, config, root):
     """Execute new or resumed arms with common validation and error capture."""
     try:
@@ -695,11 +721,7 @@ def execute_run(oc, config, root):
                 oc.apply(first[:1])
                 if config["mode"] == "external":
                     check_external_field(oc, arm, config)
-                for index, manifest in enumerate(files, 1):
-                    oc.apply(json.loads(manifest.read_text())["items"])
-                    progress(directory, "creating_workload", batches_applied=index, batches_total=len(files))
-                    if index == 1 or index % 10 == 0 or index == len(files):
-                        print(f"{utc()} {arm['name']}: applied workload batch {index}/{len(files)}", flush=True)
+                apply_workload(oc, files, directory, config.get("apply_workers", 1))
                 time.sleep(config["settle_seconds"])
             else:
                 print(f"{utc()} resuming {arm['name']} on its original pod; starting a new observation window", flush=True)
@@ -799,6 +821,7 @@ def main(argv=None):
         sub.add_argument("--candidate-source", help="source commit used to build the candidate image")
         sub.add_argument("--mode", choices=("plain", "inline", "external"), default="plain")
         sub.add_argument("--count", type=positive, default=2000)
+        sub.add_argument("--apply-workers", type=positive, default=1, help="concurrent workload-creation batches; setup completes first")
         sub.add_argument("--order", choices=("baseline,candidate", "candidate,baseline"), default="baseline,candidate")
         sub.add_argument("--resync-seconds", type=positive, default=1800)
         sub.add_argument("--cycles", type=positive, default=2)

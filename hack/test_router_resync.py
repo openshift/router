@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -92,6 +93,34 @@ class ManifestTests(unittest.TestCase):
             self.assertNotEqual(*namespaces)
             with self.assertRaisesRegex(RuntimeError, "must be empty"):
                 HARNESS.render(args)
+
+    def test_parallel_creation_finishes_setup_before_other_batches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            files = []
+            for number in range(5):
+                path = directory / f'batch-{number}.json'
+                HARNESS.write_json(path, {'items': [{'number': number}]})
+                files.append(path)
+            setup = threading.Event()
+            barrier = threading.Barrier(2, timeout=2)
+            seen = []
+            lock = threading.Lock()
+            def apply(items):
+                number = items[0]['number']
+                if number == 0:
+                    setup.set()
+                else:
+                    self.assertTrue(setup.is_set())
+                    barrier.wait()
+                with lock:
+                    seen.append(number)
+            oc = mock.Mock()
+            oc.apply.side_effect = apply
+            with mock.patch('sys.stdout', new_callable=io.StringIO):
+                HARNESS.apply_workload(oc, files, directory, 2)
+            self.assertEqual(sorted(seen), list(range(5)))
+            self.assertEqual(seen[0], 0)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -209,6 +238,10 @@ go_invalid NaN
             self.assertIsNone(report["arms"]["baseline"]["peak_sampled_router_rss_bytes"])
             self.assertFalse(report["arms"]["candidate"]["coverage"]["completed"])
             self.assertIsNone(report["arms"]["candidate"]["quiet_reload_delta"])
+            (directory / 'coverage.json').unlink()
+            incomplete = HARNESS.summarize(root)
+            self.assertFalse(incomplete['arms']['baseline']['coverage']['completed'])
+            self.assertEqual(incomplete['arms']['baseline']['quiet_reload_delta'], 0)
 
 
 class SafetyTests(unittest.TestCase):
