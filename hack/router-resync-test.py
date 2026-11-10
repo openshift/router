@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import urllib.error
 
 
 LABEL = "router-resync-test"
@@ -260,7 +261,8 @@ def field(line, name):
 def resyncs(log_text):
     """Identify resyncs conservatively when client-go reuses reflector names."""
     reflectors = {}
-    for line in log_text.splitlines():
+    lines = list(dict.fromkeys(log_text.splitlines()))
+    for line in lines:
         if "Starting reflector" not in line:
             continue
         name, kind, period = field(line, "reflector"), field(line, "type"), field(line, "resyncPeriod")
@@ -269,7 +271,7 @@ def resyncs(log_text):
     route_names = {name for name, kinds in reflectors.items()
                    if any(kind in ("*v1.Route", "v1.Route", "Route") for kind in kinds)}
     markers = {name: [] for name in route_names}
-    for line in log_text.splitlines():
+    for line in lines:
         name = field(line, "reflector")
         if "Forcing resync" in line and name in route_names:
             try:
@@ -330,7 +332,7 @@ def pod(oc, arm):
     return pods[0]
 
 
-def preflight(oc, config, root):
+def preflight(oc, config, root, existing_namespaces=()):
     """Capture cluster provenance and validate prerequisites before mutations."""
     version = oc.get("clusterversion", "version")
     write_json(root / "clusterversion.json", version)
@@ -360,7 +362,9 @@ def preflight(oc, config, root):
     # checks externalCertificate availability when that workload is requested.
     for arm in config["arms"]:
         existing = json.loads(oc.run("get", "namespace", arm["namespace"], "--ignore-not-found", "-o", "json").strip() or "null")
-        if existing:
+        if existing and arm["namespace"] in existing_namespaces:
+            check_owned(existing, config)
+        elif existing:
             raise RuntimeError(f"namespace already exists: {arm['namespace']}")
     config["server"] = oc.server()
     write_json(root / "run.json", config)
@@ -448,31 +452,76 @@ def probe(oc, arm, pod_name, sequence, timeout):
             "endpoint_config_seconds": time.time() - endpoint_start}
 
 
+def reconnect_streams(oc, processes, commands, streams, directory, port, restarts):
+    """Reconnect ended observer streams and explicitly record possible gaps."""
+    names = ("router log", "Route watch", "metrics port forward")
+    for index, process in enumerate(processes):
+        code = process.poll()
+        if code is None:
+            continue
+        now = time.time()
+        recent = [stamp for stamp in restarts[index] if now - stamp < 60]
+        if len(recent) >= 3:
+            raise RuntimeError(f"{names[index]} repeatedly stopped; inspect its stderr and stream-restarts.jsonl")
+        restarts[index] = recent + [now]
+        command = list(commands[index])
+        gap = {"time": utc(), "epoch": now, "stream": names[index], "exit_code": code,
+               "event_gap_possible": index == 1}
+        if index == 0:
+            for line in reversed((directory / "router.log").read_text().splitlines()):
+                try:
+                    timestamp = line.split()[0]
+                    epoch(timestamp)
+                except (ValueError, IndexError):
+                    continue
+                command.append("--since-time=" + timestamp)
+                gap["since_time"] = timestamp
+                break
+        if index == 2:
+            command[-1] = str(port) + ":1936"
+            offset = (directory / "port-forward.log").stat().st_size
+        processes[index] = oc.spawn(command, streams[index * 2], streams[index * 2 + 1])
+        append_json(directory / "stream-restarts.jsonl", gap)
+        if index == 2:
+            def listening():
+                with (directory / "port-forward.log").open() as output:
+                    output.seek(offset)
+                    return f"Forwarding from 127.0.0.1:{port}" in output.read()
+            wait_until(listening, 30, "reconnected metrics port forward", 0.2)
+
+
 def measure(oc, arm, config, directory):
     """Observe a quiet resync followed by a resync with periodic change probes."""
     processes = []
     streams = []
+    commands = []
     try:
         started = time.time()
-        objects = json.loads((directory / "router.json").read_text())["items"]
-        progress(directory, "starting_router")
-        oc.apply(objects)
-        oc.run("rollout", "status", "deployment/" + arm["deployment"], "-n", ROUTER_NAMESPACE,
-               "--request-timeout=0", f"--timeout={config['startup_timeout']}s", timeout=config["startup_timeout"] + 30)
+        expected_uid = config.get("resume_existing_pods", {}).get(arm["name"])
+        if not expected_uid:
+            objects = json.loads((directory / "router.json").read_text())["items"]
+            progress(directory, "starting_router")
+            oc.apply(objects)
+            oc.run("rollout", "status", "deployment/" + arm["deployment"], "-n", ROUTER_NAMESPACE,
+                   "--request-timeout=0", f"--timeout={config['startup_timeout']}s", timeout=config["startup_timeout"] + 30)
         router_pod = pod(oc, arm)
-        write_json(directory / "pod-start.json", router_pod)
+        if expected_uid and router_pod["metadata"]["uid"] != expected_uid:
+            raise RuntimeError("cannot resume: the original router pod UID changed")
+        write_json(directory / ("pod-resume.json" if expected_uid else "pod-start.json"), router_pod)
         status = router_pod["status"]["containerStatuses"][0]
         if status.get("restartCount", 0):
             raise RuntimeError("router restarted during startup; inspect artifacts")
-        ready = next(c for c in router_pod["status"]["conditions"] if c["type"] == "Ready")
-        write_json(directory / "startup.json", {"wall_seconds": time.time() - started,
-                   "container_to_ready_seconds": epoch(ready["lastTransitionTime"]) - epoch(status["state"]["running"]["startedAt"]),
-                   "image_id": status.get("imageID"), "node": router_pod["spec"]["nodeName"]})
+        if not expected_uid:
+            ready = next(c for c in router_pod["status"]["conditions"] if c["type"] == "Ready")
+            write_json(directory / "startup.json", {"wall_seconds": time.time() - started,
+                       "container_to_ready_seconds": epoch(ready["lastTransitionTime"]) - epoch(status["state"]["running"]["startedAt"]),
+                       "image_id": status.get("imageID"), "node": router_pod["spec"]["nodeName"]})
         pod_name = router_pod["metadata"]["name"]
         for filename, command in (("router.log", ["logs", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--timestamps=true", "--follow"]),
                                   ("route-watch.json", ["get", "routes", "-n", arm["namespace"], "-l", "workload=bulk", "--watch-only", "--output-watch-events", "-o", "json"])):
             output, errors = (directory / filename).open("w"), (directory / (filename + ".stderr")).open("w")
             streams.extend([output, errors])
+            commands.append(command)
             processes.append(oc.spawn(command, output, errors))
         def all_admitted():
             routes = oc.get("routes", "-n", arm["namespace"], "-l", "workload=bulk")["items"]
@@ -485,8 +534,9 @@ def measure(oc, arm, config, directory):
         forward_log = directory / "port-forward.log"
         output, errors = forward_log.open("w"), (directory / "port-forward.stderr").open("w")
         streams.extend([output, errors])
-        processes.append(oc.spawn(["port-forward", "--address=127.0.0.1", "-n", ROUTER_NAMESPACE,
-                                   "pod/" + pod_name, ":1936"], output, errors))
+        commands.append(["port-forward", "--address=127.0.0.1", "-n", ROUTER_NAMESPACE,
+                         "pod/" + pod_name, ":1936"])
+        processes.append(oc.spawn(commands[-1], output, errors))
         wait_until(lambda: "Forwarding from 127.0.0.1:" in forward_log.read_text(), 30, "metrics port forward")
         port = re.search(r"Forwarding from 127\.0\.0\.1:(\d+)", forward_log.read_text())[1]
         request = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers={
@@ -500,12 +550,18 @@ def measure(oc, arm, config, directory):
         last_probe, sequence, last_heartbeat = 0, 0, 0
         quiet_end = None
         events = []
+        restarts = [[], [], []]
         while True:
             tick = time.monotonic()
-            if any(p.poll() is not None for p in processes):
-                raise RuntimeError("a log stream, Route watch, or port forward stopped; inspect stderr artifacts")
-            with urllib.request.urlopen(request, timeout=30) as response:
-                metrics = parse_metrics(response.read().decode())
+            reconnect_streams(oc, processes, commands, streams, directory, port, restarts)
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    metrics = parse_metrics(response.read().decode())
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+                append_json(directory / "metric-gaps.jsonl", {"time": utc(), "error": str(error)})
+                stop(processes[2])
+                reconnect_streams(oc, processes, commands, streams, directory, port, restarts)
+                continue
             if "process_cpu_seconds_total" not in metrics or "template_router_reload_seconds_count" not in metrics:
                 raise RuntimeError("required process/reload metrics are missing")
             events = [e for e in resyncs((directory / "router.log").read_text()) if e["epoch"] >= observation_start]
@@ -613,6 +669,8 @@ def summarize(root):
             "quiet_router_rest_client_requests": counter_total(quiet, "rest_client_requests_total"),
             "bulk_route_versions_changed_in_quiet_window": changes,
             "probe_count": len(probes),
+            "observer_reconnections": len(json_lines(directory / "stream-restarts.jsonl")),
+            "metric_gap_count": len(json_lines(directory / "metric-gaps.jsonl")),
             "max_probe_seconds": {key: max((p[key] for p in probes), default=None)
                                   for key in ("status_seconds", "route_config_seconds", "endpoint_config_seconds")},
         }
@@ -620,27 +678,31 @@ def summarize(root):
     return report
 
 
-def run(args):
-    """Run both images sequentially, preserving evidence and failed resources."""
-    config = render(args)
-    root, oc = Path(config["results_dir"]), OC(args.context)
+def execute_run(oc, config, root):
+    """Execute new or resumed arms with common validation and error capture."""
     try:
-        preflight(oc, config, root)
+        existing = set(config.get("resume_existing_pods", {})) | set(config.get("reused_completed_arms", []))
+        preflight(oc, config, root, {a["namespace"] for a in config["arms"] if a["name"] in existing})
         for arm in config["arms"]:
             directory = root / arm["name"]
+            if arm["name"] in config.get("reused_completed_arms", []):
+                cleanup_arm(oc, arm, config)
+                continue
             print(f"{utc()} preparing {arm['name']}: {arm['image']}", flush=True)
-            files = sorted(directory.glob("workload-*.json"))
-            first = json.loads(files[0].read_text())["items"]
-            # Create the namespace separately so authorization and validation see it.
-            oc.apply(first[:1])
-            if args.mode == "external":
-                check_external_field(oc, arm, config)
-            for index, manifest in enumerate(files, 1):
-                oc.apply(json.loads(manifest.read_text())["items"])
-                progress(directory, "creating_workload", batches_applied=index, batches_total=len(files))
-                if index == 1 or index % 10 == 0 or index == len(files):
-                    print(f"{utc()} {arm['name']}: applied workload batch {index}/{len(files)}", flush=True)
-            time.sleep(config["settle_seconds"])
+            if arm["name"] not in config.get("resume_existing_pods", {}):
+                files = sorted(directory.glob("workload-*.json"))
+                first = json.loads(files[0].read_text())["items"]
+                oc.apply(first[:1])
+                if config["mode"] == "external":
+                    check_external_field(oc, arm, config)
+                for index, manifest in enumerate(files, 1):
+                    oc.apply(json.loads(manifest.read_text())["items"])
+                    progress(directory, "creating_workload", batches_applied=index, batches_total=len(files))
+                    if index == 1 or index % 10 == 0 or index == len(files):
+                        print(f"{utc()} {arm['name']}: applied workload batch {index}/{len(files)}", flush=True)
+                time.sleep(config["settle_seconds"])
+            else:
+                print(f"{utc()} resuming {arm['name']} on its original pod; starting a new observation window", flush=True)
             measure(oc, arm, config, directory)
             # Only one standalone router is active at a time. Keep manifests and
             # local evidence; remove the completed arm before the next workload.
@@ -666,6 +728,43 @@ def run(args):
     finally:
         summarize(root)
         print(f"Results: {root}", flush=True)
+
+
+def run(args):
+    """Run both images sequentially, preserving evidence and failed resources."""
+    config = render(args)
+    execute_run(OC(args.context), config, Path(config["results_dir"]))
+
+
+def resume(args):
+    """Resume unfinished arms on the same cluster into fresh result storage."""
+    source, root, oc = Path(args.from_results).resolve(), Path(args.results_dir).resolve(), OC(args.context)
+    config = json.loads((source / "run.json").read_text())
+    if not config.get("server") or oc.server() != config["server"]:
+        raise RuntimeError("cannot resume: context server does not match the recorded cluster")
+    root.mkdir(parents=True, exist_ok=True)
+    if any(root.iterdir()):
+        raise RuntimeError("resume results directory must be empty")
+    config.update(results_dir=str(root), context=args.context, command="resume", resumed_from=str(source), resumed_at=utc(),
+                  source_harness_sha256=config.get("harness_sha256"),
+                  harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                  resume_existing_pods={}, reused_completed_arms=[])
+    for arm in config["arms"]:
+        previous, destination = source / arm["name"], root / arm["name"]
+        coverage = previous / "coverage.json"
+        if coverage.exists() and json.loads(coverage.read_text()).get("completed"):
+            shutil.copytree(previous, destination)
+            config["reused_completed_arms"].append(arm["name"])
+            continue
+        destination.mkdir()
+        for path in list(previous.glob("workload-*.json")) + [previous / "router.json", previous / "startup.json", previous / "pod-start.json"]:
+            if path.exists():
+                shutil.copy2(path, destination / path.name)
+        original_pod = previous / "pod-start.json"
+        if original_pod.exists():
+            config["resume_existing_pods"][arm["name"]] = json.loads(original_pod.read_text())["metadata"]["uid"]
+    write_json(root / "run.json", config)
+    execute_run(oc, config, root)
 
 
 def cleanup(args):
@@ -724,6 +823,11 @@ def main(argv=None):
     sub.add_argument("--context", required=True)
     sub.add_argument("--results-dir", required=True)
     sub.set_defaults(function=cleanup)
+    sub = commands.add_parser("resume")
+    sub.add_argument("--context", required=True)
+    sub.add_argument("--from-results", required=True)
+    sub.add_argument("--results-dir", required=True)
+    sub.set_defaults(function=resume)
     sub = commands.add_parser("summarize")
     sub.add_argument("--results-dir", required=True)
     sub.set_defaults(function=lambda args: print(json.dumps(summarize(Path(args.results_dir).resolve()), indent=2)))

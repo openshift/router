@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 22 offline tests. A 20-route plain comparison completed on OCP
+The harness has 29 offline tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -183,6 +183,14 @@ not certify PR correctness or acceptable performance. Compare time series around
 resync, repeat suspicious differences in reverse order, and inspect reload failures,
 Route events, pod restarts, node load, and CPU limits before attributing a result.
 
+Observer streams can end normally when the API server closes a watch. The
+harness reconnects them with a bounded retry rate and records each event in
+`stream-restarts.jsonl`. Log reconnection resumes from the last timestamp;
+duplicate lines at that boundary do not count as extra resyncs. Route watch
+reconnection can have a gap, so before/after resource versions remain the check
+for unchanged bulk objects. Metrics transport gaps are separately recorded in
+`metric-gaps.jsonl`; sampled peaks spanning a gap are lower-resolution evidence.
+
 ## Cleanup and interruption
 
 Completed arms are deleted before the next image runs. Local manifests and
@@ -200,6 +208,24 @@ Cleanup verifies the API server URL against the recorded run and checks ownershi
 labels before deleting each named test Deployment, NetworkPolicy, and Namespace.
 It never deletes by an unconstrained selector. Results directories use private
 permissions and contain synthetic TLS private keys in certificate modes.
+
+To resume an interrupted measurement on the same cluster, preserve the old
+directory and choose a new empty result directory:
+
+```sh
+python3 hack/router-resync-test.py resume \
+  --context "$TEST_CONTEXT" \
+  --from-results /path/to/interrupted-run \
+  --results-dir /path/to/resumed-run
+```
+
+Resume checks the API server identity, ownership, pod UID, and restart count.
+An unfinished arm with its original pod resumes without redeploying it, using
+a fresh observation window. Original startup records are retained as historical
+data; pre-observation cumulative CPU for a resumed process is not a new startup
+measurement. Completed arm data is copied and reused, and unstarted arms are
+created normally. Both the source and new harness hashes are recorded. Source
+artifacts and prior incomplete measurements remain untouched.
 
 ## Local checks
 

@@ -121,6 +121,7 @@ class EvidenceTests(unittest.TestCase):
         log = '''2026-11-09T12:00:00.123456789Z "Starting reflector" "type"="*v1.Route" "reflector"="factory.go:320"
 2026-11-09T12:30:00.123456789Z "Forcing resync" "reflector"="factory.go:320"'''
         self.assertEqual(len(HARNESS.resyncs(log)), 1)
+        self.assertEqual(len(HARNESS.resyncs(log + '\n' + log.splitlines()[-1])), 1)
 
     def test_shared_client_go_reflector_names_require_complete_groups(self):
         starts = '\n'.join(f'2026-11-09T12:00:00Z "Starting reflector" type="*v1.{kind}" resyncPeriod="30s" reflector="reflector.go:343"'
@@ -263,6 +264,103 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not owned"):
             HARNESS.cleanup_arm(oc, {"deployment": "test", "namespace": "test"}, configuration())
         self.assertEqual(oc.run.call_count, 1)
+
+    def test_resume_rejects_wrong_cluster_without_executing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "source"
+            source.mkdir()
+            HARNESS.write_json(source / "run.json", {"server": "https://old", "arms": []})
+            with mock.patch.object(HARNESS, "OC") as oc, mock.patch.object(HARNESS, "execute_run") as execute:
+                oc.return_value.server.return_value = "https://other"
+                with self.assertRaisesRegex(RuntimeError, "does not match"):
+                    HARNESS.resume(argparse.Namespace(context="test", from_results=str(source), results_dir=str(Path(temporary) / "new")))
+                execute.assert_not_called()
+
+    def test_resume_keeps_original_results_and_pod_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, destination = Path(temporary) / "old", Path(temporary) / "new"
+            (source / "baseline").mkdir(parents=True)
+            (source / "candidate").mkdir()
+            config = configuration(server="https://same", arms=[{"name": "baseline"}, {"name": "candidate"}])
+            HARNESS.write_json(source / "run.json", config)
+            HARNESS.write_json(source / "baseline" / "pod-start.json", {"metadata": {"uid": "original-pod"}})
+            (source / "baseline" / "samples.jsonl").write_text('{"old": true}\n')
+            with mock.patch.object(HARNESS, "OC") as oc, mock.patch.object(HARNESS, "execute_run") as execute:
+                oc.return_value.server.return_value = "https://same"
+                HARNESS.resume(argparse.Namespace(context="test", from_results=str(source), results_dir=str(destination)))
+            new_config = json.loads((destination / "run.json").read_text())
+            self.assertEqual(new_config["resume_existing_pods"], {"baseline": "original-pod"})
+            self.assertEqual(new_config["resumed_from"], str(source.resolve()))
+            self.assertFalse((destination / "baseline" / "samples.jsonl").exists())
+            self.assertEqual((source / "baseline" / "samples.jsonl").read_text(), '{"old": true}\n')
+            execute.assert_called_once()
+
+
+class StreamTests(unittest.TestCase):
+    """Exercise normal watch termination and bounded reconnection."""
+
+    def test_clean_watch_eof_is_reconnected_and_gap_is_recorded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            oc = mock.Mock()
+            processes = [mock.Mock(), mock.Mock(), mock.Mock()]
+            for process in processes:
+                process.poll.return_value = None
+            processes[1].poll.return_value = 0
+            commands = [["logs"], ["get", "routes", "--watch-only"], ["port-forward", ":1936"]]
+            streams = [io.StringIO() for _ in range(6)]
+            HARNESS.reconnect_streams(oc, processes, commands, streams, directory, "12345", [[], [], []])
+            oc.spawn.assert_called_once_with(commands[1], streams[2], streams[3])
+            record = HARNESS.json_lines(directory / "stream-restarts.jsonl")[0]
+            self.assertEqual(record["stream"], "Route watch")
+            self.assertTrue(record["event_gap_possible"])
+
+    def test_log_reconnect_uses_last_timestamp(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "router.log").write_text('2026-11-10T15:11:34.123456789Z a log line\n')
+            oc = mock.Mock()
+            processes = [mock.Mock()]
+            processes[0].poll.return_value = 0
+            streams = [io.StringIO(), io.StringIO()]
+            HARNESS.reconnect_streams(oc, processes, [["logs", "--follow"]], streams, directory, "12345", [[]])
+            self.assertIn("--since-time=2026-11-10T15:11:34.123456789Z", oc.spawn.call_args.args[0])
+
+    def test_repeated_stream_failure_is_bounded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            processes = [mock.Mock()]
+            processes[0].poll.return_value = 1
+            with mock.patch.object(HARNESS.time, "time", return_value=100):
+                with self.assertRaisesRegex(RuntimeError, "repeatedly stopped"):
+                    HARNESS.reconnect_streams(mock.Mock(), processes, [["logs"]], [], Path(temporary), "12345", [[90, 91, 92]])
+
+    def test_port_forward_rebinds_the_original_local_port(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = directory / "port-forward.log"
+            processes = [mock.Mock(), mock.Mock(), mock.Mock()]
+            for process in processes:
+                process.poll.return_value = None
+            processes[2].poll.return_value = 1
+            oc = mock.Mock()
+            def spawn(command, output, errors):
+                output.write('Forwarding from 127.0.0.1:12345 -> 1936\n')
+                output.flush()
+                return mock.Mock()
+            oc.spawn.side_effect = spawn
+            with path.open('w') as output:
+                streams = [io.StringIO() for _ in range(4)] + [output, io.StringIO()]
+                HARNESS.reconnect_streams(oc, processes, [['logs'], ['get'], ['port-forward', ':1936']], streams, directory, '12345', [[], [], []])
+            self.assertEqual(oc.spawn.call_args.args[0][-1], '12345:1936')
+
+    def test_resume_refuses_a_replaced_pod_before_redeployment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            oc = mock.Mock()
+            oc.get.return_value = {'items': [{'metadata': {'uid': 'replacement', 'name': 'pod'}}]}
+            config = configuration(resume_existing_pods={'baseline': 'original'})
+            with self.assertRaisesRegex(RuntimeError, 'pod UID changed'):
+                HARNESS.measure(oc, {'name': 'baseline', 'deployment': 'test'}, config, Path(temporary))
+            oc.apply.assert_not_called()
 
 
 class MeasurementTests(unittest.TestCase):
