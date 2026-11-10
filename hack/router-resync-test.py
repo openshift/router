@@ -437,8 +437,9 @@ def snapshot_cgroup(oc, pod_name, destination):
 def check_external_field(oc, arm, config):
     """Reject API servers that silently prune the feature-gated field."""
     test_route = route("feature-check", arm["namespace"], config["run_id"], "bulk", "external")
+    test_route["spec"]["tls"]["externalCertificate"]["name"] = "r-000000"
     returned = json.loads(oc.run("create", "--dry-run=server", "-o", "json", "-f", "-", data=json.dumps(test_route)))
-    if returned.get("spec", {}).get("tls", {}).get("externalCertificate", {}).get("name") != "feature-check":
+    if returned.get("spec", {}).get("tls", {}).get("externalCertificate", {}).get("name") != "r-000000":
         raise RuntimeError("API server did not preserve spec.tls.externalCertificate; the feature must already be enabled")
 
 
@@ -878,6 +879,10 @@ def execute_run(oc, config, root):
                 first = json.loads(files[0].read_text())["items"]
                 oc.apply(first[:1])
                 if config["mode"] == "external":
+                    # Admission checks both Secret existence and the router's
+                    # permissions, even for a dry-run Route.
+                    oc.apply([obj for obj in first if obj["kind"] in ("Role", "RoleBinding")]
+                             + [next(obj for obj in first if obj["kind"] == "Secret")])
                     check_external_field(oc, arm, config)
                 apply_workload(oc, files, directory, config.get("apply_workers", 1))
                 time.sleep(config["settle_seconds"])

@@ -429,7 +429,7 @@ class SafetyTests(unittest.TestCase):
         oc.run.return_value = json.dumps({"spec": {"tls": {"termination": "edge"}}})
         with self.assertRaisesRegex(RuntimeError, "did not preserve"):
             HARNESS.check_external_field(oc, {"namespace": "test"}, configuration())
-        oc.run.return_value = json.dumps({"spec": {"tls": {"externalCertificate": {"name": "feature-check"}}}})
+        oc.run.return_value = json.dumps({"spec": {"tls": {"externalCertificate": {"name": "r-000000"}}}})
         HARNESS.check_external_field(oc, {"namespace": "test"}, configuration())
 
     def test_stop_kills_and_reaps_an_unresponsive_child(self):
