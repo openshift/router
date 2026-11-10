@@ -220,6 +220,37 @@ go_invalid NaN
             result = HARNESS.probe(oc, {"namespace": "test"}, "pod", 1, 10)
         self.assertEqual(result["sequence"], 1)
 
+    def test_probe_status_timeout_preserves_configuration_observations(self):
+        oc = mock.Mock()
+        oc.get.return_value = {"status": {"ingress": []}}
+        def wait(predicate, timeout, description, *args):
+            if description == "probe route status":
+                raise HARNESS.ObservationTimeout("not admitted")
+            self.assertTrue(predicate())
+        with mock.patch.object(HARNESS, "wait_until", side_effect=wait):
+            result = HARNESS.probe(oc, {"namespace": "test"}, "pod", 1, 120)
+        self.assertIsNone(result["status_seconds"])
+        self.assertIsNotNone(result["route_config_seconds"])
+        self.assertIsNotNone(result["endpoint_config_seconds"])
+        self.assertEqual(result["failed_stages"], ["status_seconds"])
+        self.assertEqual(result["timeout_seconds"], 120)
+        self.assertEqual(result["route_at_timeout"], oc.get.return_value)
+
+    def test_probe_does_not_hide_api_errors_as_observation_timeouts(self):
+        oc = mock.Mock()
+        oc.get.side_effect = RuntimeError("forbidden")
+        with mock.patch.object(HARNESS, "wait_until", side_effect=lambda predicate, *args: predicate()):
+            with self.assertRaisesRegex(RuntimeError, "forbidden"):
+                HARNESS.probe(oc, {"namespace": "test"}, "pod", 1, 120)
+
+    def test_resumed_probe_changes_the_existing_endpoint_address(self):
+        oc = mock.Mock()
+        oc.get.side_effect = lambda kind, *args: {"endpoints": [{"addresses": ["192.0.2.11"]}]} if kind == "endpointslice" else {}
+        with mock.patch.object(HARNESS, "wait_until", return_value=None):
+            HARNESS.probe(oc, {"namespace": "test"}, "pod", 17, 120)
+        patches = [c for c in oc.run.call_args_list if c.args[:2] == ("patch", "endpointslice")]
+        self.assertEqual(json.loads(patches[0].args[-1])["endpoints"][0]["addresses"], ["192.0.2.10"])
+
     def test_summary_separates_probe_reloads_and_marks_incomplete_arms(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -242,6 +273,72 @@ go_invalid NaN
             incomplete = HARNESS.summarize(root)
             self.assertFalse(incomplete['arms']['baseline']['coverage']['completed'])
             self.assertEqual(incomplete['arms']['baseline']['quiet_reload_delta'], 0)
+
+    def test_summary_keeps_probe_timeouts_separate_from_observed_latency(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = configuration(arms=[{"name": "baseline", "image": "base"}])
+            HARNESS.write_json(root / "run.json", config)
+            (root / "baseline").mkdir()
+            HARNESS.append_json(root / "baseline/probes.jsonl", {"status_seconds": None,
+                "route_config_seconds": 2, "endpoint_config_seconds": 4, "failed_stages": ["status_seconds"], "timeout_seconds": 120})
+            report = HARNESS.summarize(root)["arms"]["baseline"]
+            self.assertEqual(report["failed_probe_count"], 1)
+            self.assertIsNone(report["max_probe_seconds"]["status_seconds"])
+            self.assertEqual(report["max_probe_seconds"]["route_config_seconds"], 2)
+
+
+class QuietReuseTests(unittest.TestCase):
+    """Reuse only the completed phase of an interrupted observation."""
+
+    def quiet_source(self, source, markers=True):
+        source.mkdir()
+        HARNESS.write_json(source / "pod-start.json", {"metadata": {"uid": "original-pod"}})
+        HARNESS.write_json(source / "observation.json", {"started_epoch": 1000})
+        for stamp, phase in ((1001, "quiet"), (1003, "quiet"), (1004, "quiet"), (1005, "quiet"), (1006, "probes")):
+            HARNESS.append_json(source / "samples.jsonl", {"epoch": stamp, "phase": phase, "metrics": {}})
+        log = '1970-01-01T00:16:40Z "Starting reflector" type="*v1.Route" reflector="route.go:1"\n'
+        if markers:
+            log += '1970-01-01T00:16:44Z "Forcing resync" reflector="route.go:1"\n'
+            log += '1970-01-01T00:16:48Z "Forcing resync" reflector="route.go:1"\n'
+        (source / "router.log").write_text(log)
+        routes = {"items": [{"status": {"ingress": [{"routerName": "resync-test",
+                    "conditions": [{"type": "Admitted", "status": "True"}]}]}}]}
+        for name in ("routes-before.json", "routes-quiet-end.json"):
+            HARNESS.write_json(source / name, routes)
+        for name in ("cgroup-before.json", "cgroup-quiet-end.json"):
+            HARNESS.write_json(source / name, {"cpu_stat": None})
+
+    def test_reuse_preserves_source_and_excludes_interrupted_probe_phase(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, destination = Path(temporary) / "old", Path(temporary) / "new"
+            self.quiet_source(source)
+            destination.mkdir()
+            config = configuration(count=1, sample_seconds=1, tail_seconds=1)
+            reused = HARNESS.reuse_completed_quiet(source, destination, config)
+            self.assertEqual(reused["pod_uid"], "original-pod")
+            self.assertEqual(reused["quiet_end_epoch"], 1005)
+            self.assertEqual([e["epoch"] for e in reused["route_resyncs"]], [1004])
+            self.assertEqual(len(HARNESS.json_lines(destination / "samples.jsonl")), 4)
+            self.assertEqual(len(HARNESS.json_lines(source / "samples.jsonl")), 5)
+
+    def test_reuse_rejects_elapsed_time_without_observed_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, destination = Path(temporary) / "old", Path(temporary) / "new"
+            self.quiet_source(source, markers=False)
+            destination.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "no complete observed group"):
+                HARNESS.reuse_completed_quiet(source, destination, configuration(count=1, tail_seconds=1))
+
+    def test_reuse_rejects_missing_metrics_around_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, destination = Path(temporary) / "old", Path(temporary) / "new"
+            self.quiet_source(source)
+            destination.mkdir()
+            samples = [{"epoch": 900, "phase": "quiet"}, {"epoch": 1100, "phase": "quiet"}]
+            (source / "samples.jsonl").write_text(''.join(json.dumps(s) + '\n' for s in samples))
+            with self.assertRaisesRegex(RuntimeError, "metrics do not bracket"):
+                HARNESS.reuse_completed_quiet(source, destination, configuration(count=1, tail_seconds=1))
 
 
 class SafetyTests(unittest.TestCase):
@@ -399,7 +496,7 @@ class StreamTests(unittest.TestCase):
 class MeasurementTests(unittest.TestCase):
     """Exercise the observation loop without a cluster or real waiting."""
 
-    def measurement(self, directory, emit_markers):
+    def measurement(self, directory, emit_markers, probe_delay=0, probe_failure=False, reused_quiet=False):
         config = configuration(count=1, settle_seconds=1, sample_seconds=1, tail_seconds=1,
                                resync_seconds=4, probe_interval=1)
         arm = dict(name="baseline", namespace="test", deployment="test", image="base")
@@ -412,6 +509,15 @@ class MeasurementTests(unittest.TestCase):
         route = {"metadata": {"name": "bulk", "resourceVersion": "1"},
                  "status": {"ingress": [{"routerName": "resync-test",
                                           "conditions": [{"type": "Admitted", "status": "True"}]}]}}
+        if reused_quiet:
+            config.update(resume_existing_pods={"baseline": "pod-uid"}, reused_quiet_windows={"baseline": {
+                "pod_uid": "pod-uid", "started_epoch": 900, "quiet_end_epoch": 905,
+                "route_resyncs": [{"epoch": 904}], "source_results": "old/baseline"}})
+            for stamp in (901, 905):
+                HARNESS.append_json(directory / "samples.jsonl", {"epoch": stamp, "phase": "quiet",
+                                    "metrics": {"process_cpu_seconds_total": 0, "template_router_reload_seconds_count": 1}})
+            HARNESS.write_json(directory / "routes-before.json", {"items": [route]})
+            HARNESS.write_json(directory / "routes-quiet-end.json", {"items": [route]})
         oc = mock.Mock()
         oc.run.return_value = "usage_usec 100\nnr_throttled 0\nthrottled_usec 0\n"
         oc.get.side_effect = lambda kind, *args: {"items": [router_pod] if kind == "pods" else [route]}
@@ -423,6 +529,8 @@ class MeasurementTests(unittest.TestCase):
             path = directory / "router.log"
             if path.exists() and emit_markers:
                 lines = ['1970-01-01T00:16:40Z "Starting reflector" type="*v1.Route" reflector="route.go:1"']
+                if reused_quiet:
+                    lines.append('1970-01-01T00:16:00Z "Forcing resync" reflector="route.go:1"')
                 for stamp, iso in ((1004, "1970-01-01T00:16:44Z"), (1008, "1970-01-01T00:16:48Z")):
                     if clock[0] >= stamp:
                         lines.append(f'{iso} "Forcing resync" reflector="route.go:1"')
@@ -443,12 +551,22 @@ class MeasurementTests(unittest.TestCase):
             f"process_cpu_seconds_total {clock[0] - 1000}\n"
             "template_router_reload_seconds_count 1\n").encode()
         probe = mock.Mock(side_effect=lambda *args: {"status_seconds": 0.1, "route_config_seconds": 0.2,
-                                                    "endpoint_config_seconds": 0.3, "started_epoch": clock[0]})
+                                                    "endpoint_config_seconds": 0.3, "started_epoch": clock[0],
+                                                    "failed_stages": ["status_seconds"] if probe_failure else []})
+        executor = mock.Mock()
+        def submit(function, *args):
+            submitted = clock[0]
+            future = mock.Mock()
+            future.done.side_effect = lambda: clock[0] >= submitted + probe_delay
+            future.result.side_effect = lambda: function(*args)
+            return future
+        executor.submit.side_effect = submit
         with mock.patch.object(HARNESS.time, "time", side_effect=lambda: clock[0]), \
              mock.patch.object(HARNESS.time, "monotonic", side_effect=lambda: clock[0]), \
              mock.patch.object(HARNESS.time, "sleep", side_effect=sleep), \
              mock.patch.object(HARNESS.urllib.request, "urlopen", return_value=response), \
              mock.patch.object(HARNESS, "probe", probe), \
+             mock.patch.object(HARNESS, "ThreadPoolExecutor", return_value=executor), \
              mock.patch("sys.stdout", new_callable=io.StringIO):
             if emit_markers:
                 HARNESS.measure(oc, arm, config, directory)
@@ -481,6 +599,33 @@ class MeasurementTests(unittest.TestCase):
             probe = self.measurement(directory, False)
             self.assertFalse((directory / "coverage.json").exists())
             probe.assert_not_called()
+
+    def test_pending_probe_does_not_block_metrics_or_resync_observation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            probe = self.measurement(directory, True, probe_delay=10)
+            samples = HARNESS.json_lines(directory / "samples.jsonl")
+            self.assertGreaterEqual(len([s for s in samples if 1006 <= s["epoch"] < 1016]), 10)
+            self.assertTrue(json.loads((directory / "coverage.json").read_text())["completed"])
+            probe.assert_called_once()
+
+    def test_recorded_probe_failure_does_not_abort_coverage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.measurement(directory, True, probe_failure=True)
+            self.assertTrue(json.loads((directory / "coverage.json").read_text())["completed"])
+            self.assertTrue(HARNESS.json_lines(directory / "probes.jsonl")[0]["failed_stages"])
+
+    def test_quiet_reuse_needs_one_new_group_and_excludes_unobserved_groups(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.measurement(directory, True, reused_quiet=True)
+            coverage = json.loads((directory / "coverage.json").read_text())
+            self.assertEqual([e["epoch"] for e in coverage["route_resyncs"]], [904, 1004])
+            self.assertEqual(coverage["quiet_end_epoch"], 905)
+            self.assertEqual(len([s for s in HARNESS.json_lines(directory / "samples.jsonl") if s["phase"] == "quiet"]), 2)
+            self.assertTrue((directory / "routes-resume.json").exists())
+            self.assertIn("reused completed quiet window", (directory / "metric-gaps.jsonl").read_text())
 
 
 if __name__ == "__main__":

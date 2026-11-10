@@ -313,6 +313,10 @@ def resyncs(log_text):
     return sorted(events, key=lambda event: event["epoch"])
 
 
+class ObservationTimeout(RuntimeError):
+    """Distinguish an unobserved result from an API or process failure."""
+
+
 def wait_until(predicate, timeout, description, interval=1):
     """Wait for an observable result; propagate API and process failures."""
     deadline = time.monotonic() + timeout
@@ -320,7 +324,7 @@ def wait_until(predicate, timeout, description, interval=1):
         if predicate():
             return
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"timed out waiting for {description}")
+            raise ObservationTimeout(f"timed out waiting for {description}")
         time.sleep(interval)
 
 
@@ -421,11 +425,18 @@ def probe(oc, arm, pod_name, sequence, timeout):
     """Measure status and persisted configuration propagation, without live backends."""
     namespace = arm["namespace"]
     host = f"probe-{sequence}.{namespace}.example.test"
-    address = f"192.0.2.{10 + sequence % 2}"
+    endpoints = oc.get("endpointslice", "probe", "-n", namespace).get("endpoints", [])
+    addresses = {address for endpoint in endpoints for address in endpoint.get("addresses", [])}
+    address = "192.0.2.10" if "192.0.2.11" in addresses else "192.0.2.11"
     started = time.time()
     oc.run("patch", "route", "probe", "-n", namespace, "--type=merge", "-p", json.dumps({"spec": {"host": host}}))
-    wait_until(lambda: admitted(oc.get("route", "probe", "-n", namespace), host), timeout, "probe route status", 0.5)
-    status_seconds = time.time() - started
+
+    def observed(predicate, description, stage_start):
+        try:
+            wait_until(predicate, timeout, description, 0.5)
+            return time.time() - stage_start
+        except ObservationTimeout:
+            return None
 
     def configured(value, filename):
         # Arguments are passed directly to grep; hosts/IPs are never shell code.
@@ -441,16 +452,28 @@ def probe(oc, arm, pod_name, sequence, timeout):
     # HAProxy's host maps contain Go regexp.QuoteMeta output, so dots in
     # these DNS hostnames are escaped rather than stored as literal dots.
     map_host = host.replace(".", "\\.")
-    wait_until(lambda: configured(map_host, "/var/lib/haproxy/conf/os_http_be.map"), timeout, "probe host map", 0.5)
-    route_seconds = time.time() - started
-    endpoint_start = time.time()
-    oc.run("patch", "endpointslice", "probe", "-n", namespace, "--type=merge", "-p",
-           json.dumps({"endpoints": [{"addresses": [address], "conditions": {"ready": True}}]}))
-    wait_until(lambda: configured(address + ":8080", "/var/lib/haproxy/conf/haproxy.config"), timeout,
-               "probe endpoint configuration", 0.5)
-    return {"time": utc(), "started_epoch": started, "sequence": sequence,
-            "status_seconds": status_seconds, "route_config_seconds": route_seconds,
-            "endpoint_config_seconds": time.time() - endpoint_start}
+    # Status can be suppressed by the contention tracker while configuration
+    # still converges. Observe both independently and retain a timeout as data.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        status = executor.submit(observed, lambda: admitted(oc.get("route", "probe", "-n", namespace), host),
+                                 "probe route status", started)
+        route_seconds = observed(lambda: configured(map_host, "/var/lib/haproxy/conf/os_http_be.map"),
+                                 "probe host map", started)
+        endpoint_start = time.time()
+        oc.run("patch", "endpointslice", "probe", "-n", namespace, "--type=merge", "-p",
+               json.dumps({"endpoints": [{"addresses": [address], "conditions": {"ready": True}}]}))
+        endpoint_seconds = observed(lambda: configured(address + ":8080", "/var/lib/haproxy/conf/haproxy.config"),
+                                    "probe endpoint configuration", endpoint_start)
+        status_seconds = status.result()
+    result = {"time": utc(), "started_epoch": started, "sequence": sequence,
+              "status_seconds": status_seconds, "route_config_seconds": route_seconds,
+              "endpoint_config_seconds": endpoint_seconds}
+    result["failed_stages"] = [name for name in ("status_seconds", "route_config_seconds", "endpoint_config_seconds")
+                               if result[name] is None]
+    if result["failed_stages"]:
+        result["timeout_seconds"] = timeout
+        result["route_at_timeout"] = oc.get("route", "probe", "-n", namespace)
+    return result
 
 
 def reconnect_streams(oc, processes, commands, streams, directory, port, restarts):
@@ -496,9 +519,14 @@ def measure(oc, arm, config, directory):
     processes = []
     streams = []
     commands = []
+    probe_executor = ThreadPoolExecutor(max_workers=1)
+    pending_probe = None
     try:
         started = time.time()
         expected_uid = config.get("resume_existing_pods", {}).get(arm["name"])
+        reused_quiet = config.get("reused_quiet_windows", {}).get(arm["name"])
+        if reused_quiet and reused_quiet["pod_uid"] != expected_uid:
+            raise RuntimeError("cannot reuse quiet window without its original router pod")
         if not expected_uid:
             objects = json.loads((directory / "router.json").read_text())["items"]
             progress(directory, "starting_router")
@@ -542,14 +570,25 @@ def measure(oc, arm, config, directory):
         port = re.search(r"Forwarding from 127\.0\.0\.1:(\d+)", forward_log.read_text())[1]
         request = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers={
             "Authorization": "Basic " + base64.b64encode(b"resync:resync-test").decode()})
-        snapshot_routes(oc, arm, directory / "routes-before.json")
-        snapshot_cgroup(oc, pod_name, directory / "cgroup-before.json")
+        snapshot_routes(oc, arm, directory / ("routes-resume.json" if reused_quiet else "routes-before.json"))
+        snapshot_cgroup(oc, pod_name, directory / ("cgroup-resume.json" if reused_quiet else "cgroup-before.json"))
         observation_start = time.time()
         progress(directory, "observing", started_epoch=observation_start)
-        write_json(directory / "observation.json", {"started_epoch": observation_start, "time": utc()})
+        observation = {"started_epoch": observation_start, "time": utc()}
+        if reused_quiet:
+            observation.update(started_epoch=reused_quiet["started_epoch"], resumed_epoch=observation_start,
+                               reused_quiet_from=reused_quiet["source_results"])
+            append_json(directory / "metric-gaps.jsonl", {"time": utc(), "reason": "reused completed quiet window; collection interrupted",
+                        "started_epoch": reused_quiet["quiet_end_epoch"], "finished_epoch": observation_start})
+        write_json(directory / "observation.json", observation)
         deadline = observation_start + config["resync_seconds"] * (config["cycles"] + 1) + config["tail_seconds"] + 300
         last_probe, sequence, last_heartbeat = 0, 0, 0
-        quiet_end = None
+        if expected_uid:
+            host = oc.get("route", "probe", "-n", arm["namespace"]).get("spec", {}).get("host", "")
+            previous_sequence = re.match(r"probe-(\d+)\.", host)
+            sequence = int(previous_sequence[1]) if previous_sequence else 0
+        quiet_end = reused_quiet["quiet_end_epoch"] if reused_quiet else None
+        carried_events = reused_quiet["route_resyncs"] if reused_quiet else []
         events = []
         restarts = [[], [], []]
         while True:
@@ -565,7 +604,7 @@ def measure(oc, arm, config, directory):
                 continue
             if "process_cpu_seconds_total" not in metrics or "template_router_reload_seconds_count" not in metrics:
                 raise RuntimeError("required process/reload metrics are missing")
-            events = [e for e in resyncs((directory / "router.log").read_text()) if e["epoch"] >= observation_start]
+            events = carried_events + [e for e in resyncs((directory / "router.log").read_text()) if e["epoch"] >= observation_start]
             now = time.time()
             # Keep the first observed cycle quiet, including its tail. Later
             # cycles include probes, whose reloads are expected and separated.
@@ -575,10 +614,14 @@ def measure(oc, arm, config, directory):
                 quiet_end = now
                 snapshot_routes(oc, arm, directory / "routes-quiet-end.json")
                 snapshot_cgroup(oc, pod_name, directory / "cgroup-quiet-end.json")
-            if phase == "probes" and now - last_probe >= config["probe_interval"]:
+            if pending_probe is not None and pending_probe.done():
+                append_json(directory / "probes.jsonl", pending_probe.result())
+                pending_probe = None
+                last_probe = now
+            covered = len(events) >= config["cycles"] and now >= events[-1]["epoch"] + config["tail_seconds"]
+            if phase == "probes" and pending_probe is None and not covered and now - last_probe >= config["probe_interval"]:
                 sequence += 1
-                append_json(directory / "probes.jsonl", probe(oc, arm, pod_name, sequence, config["probe_timeout"]))
-                last_probe = time.time()
+                pending_probe = probe_executor.submit(probe, oc, arm, pod_name, sequence, config["probe_timeout"])
             if now - last_heartbeat >= 60:
                 progress(directory, "observing", resyncs=len(events), required=config["cycles"], measurement_phase=phase)
                 print(f"{utc()} {arm['name']}: {len(events)}/{config['cycles']} observed Route resyncs; phase={phase}", flush=True)
@@ -586,7 +629,7 @@ def measure(oc, arm, config, directory):
                 current = pod(oc, arm)
                 if current["metadata"]["uid"] != router_pod["metadata"]["uid"] or current["status"]["containerStatuses"][0].get("restartCount", 0):
                     raise RuntimeError("router pod was replaced or restarted during measurement")
-            if len(events) >= config["cycles"] and now >= events[-1]["epoch"] + config["tail_seconds"]:
+            if covered and pending_probe is None:
                 break
             if now > deadline:
                 raise RuntimeError(f"only {len(events)} Route resyncs observed before timeout; no timing-based pass is inferred")
@@ -596,11 +639,16 @@ def measure(oc, arm, config, directory):
         final_routes = json.loads((directory / "routes-after.json").read_text())["items"]
         if len(final_routes) != config["count"] or not all(admitted(r) for r in final_routes):
             raise RuntimeError("bulk routes disappeared or lost admission during measurement")
-        write_json(directory / "pod-end.json", pod(oc, arm))
+        final_pod = pod(oc, arm)
+        write_json(directory / "pod-end.json", final_pod)
+        if final_pod["metadata"]["uid"] != router_pod["metadata"]["uid"] or final_pod["status"]["containerStatuses"][0].get("restartCount", 0):
+            raise RuntimeError("router pod was replaced or restarted at measurement completion")
         write_json(directory / "coverage.json", {"route_resyncs": events, "quiet_end_epoch": quiet_end,
-                                                "completed": True, "finished": utc()})
+                                                "completed": True, "finished": utc(),
+                                                "reused_quiet_window": reused_quiet})
         progress(directory, "completed", resyncs=len(events))
     finally:
+        probe_executor.shutdown(wait=True, cancel_futures=True)
         for process in processes:
             stop(process)
         for stream in streams:
@@ -671,9 +719,10 @@ def summarize(root):
             "quiet_router_rest_client_requests": counter_total(quiet, "rest_client_requests_total"),
             "bulk_route_versions_changed_in_quiet_window": changes,
             "probe_count": len(probes),
+            "failed_probe_count": sum(bool(p.get("failed_stages")) for p in probes),
             "observer_reconnections": len(json_lines(directory / "stream-restarts.jsonl")),
             "metric_gap_count": len(json_lines(directory / "metric-gaps.jsonl")),
-            "max_probe_seconds": {key: max((p[key] for p in probes), default=None)
+            "max_probe_seconds": {key: max((p[key] for p in probes if p.get(key) is not None), default=None)
                                   for key in ("status_seconds", "route_config_seconds", "endpoint_config_seconds")},
         }
     write_json(root / "summary.json", report)
@@ -758,6 +807,44 @@ def run(args):
     execute_run(OC(args.context), config, Path(config["results_dir"]))
 
 
+def reuse_completed_quiet(previous, destination, config):
+    """Carry an observed quiet cycle and its evidence into a guarded resume."""
+    if config["cycles"] < 2 or not config["probe_interval"]:
+        raise RuntimeError("quiet-window reuse requires a quiet cycle followed by a probe cycle")
+    samples = [s for s in json_lines(previous / "samples.jsonl") if s["phase"] == "quiet"]
+    required = ("observation.json", "router.log", "routes-before.json", "routes-quiet-end.json",
+                "cgroup-before.json", "cgroup-quiet-end.json")
+    if len(samples) < 2 or not all((previous / name).exists() for name in required):
+        raise RuntimeError("cannot reuse quiet window: completed quiet artifacts are missing")
+    observation = json.loads((previous / "observation.json").read_text())
+    events = [e for e in resyncs((previous / "router.log").read_text())
+              if observation["started_epoch"] <= e["epoch"] <= samples[-1]["epoch"] - config["tail_seconds"]]
+    if not events:
+        raise RuntimeError("cannot reuse quiet window: no complete observed group and tail")
+    event = events[0]
+    near = max(10, config["sample_seconds"] * 3)
+    if not any(event["epoch"] - near <= s["epoch"] < event["epoch"] for s in samples) or not any(
+            event["epoch"] <= s["epoch"] <= event["epoch"] + near for s in samples):
+        raise RuntimeError("cannot reuse quiet window: metrics do not bracket the resync")
+    for name in ("routes-before.json", "routes-quiet-end.json"):
+        routes = json.loads((previous / name).read_text())["items"]
+        if len(routes) != config["count"] or not all(admitted(r) for r in routes):
+            raise RuntimeError("cannot reuse quiet window: bulk admission was incomplete")
+    for name in required[2:]:
+        shutil.copy2(previous / name, destination / name)
+    for sample in samples:
+        append_json(destination / "samples.jsonl", sample)
+    for name in ("stream-restarts.jsonl", "metric-gaps.jsonl"):
+        for record in json_lines(previous / name):
+            if epoch(record["time"]) <= samples[-1]["epoch"]:
+                append_json(destination / name, record)
+    reused = {"source_results": str(previous), "started_epoch": observation["started_epoch"],
+              "quiet_end_epoch": samples[-1]["epoch"], "route_resyncs": [event],
+              "pod_uid": json.loads((previous / "pod-start.json").read_text())["metadata"]["uid"]}
+    write_json(destination / "reused-quiet.json", reused)
+    return reused
+
+
 def resume(args):
     """Resume unfinished arms on the same cluster into fresh result storage."""
     source, root, oc = Path(args.from_results).resolve(), Path(args.results_dir).resolve(), OC(args.context)
@@ -770,7 +857,7 @@ def resume(args):
     config.update(results_dir=str(root), context=args.context, command="resume", resumed_from=str(source), resumed_at=utc(),
                   source_harness_sha256=config.get("harness_sha256"),
                   harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                  resume_existing_pods={}, reused_completed_arms=[])
+                  resume_existing_pods={}, reused_completed_arms=[], reused_quiet_windows={})
     for arm in config["arms"]:
         previous, destination = source / arm["name"], root / arm["name"]
         coverage = previous / "coverage.json"
@@ -785,6 +872,8 @@ def resume(args):
         original_pod = previous / "pod-start.json"
         if original_pod.exists():
             config["resume_existing_pods"][arm["name"]] = json.loads(original_pod.read_text())["metadata"]["uid"]
+            if getattr(args, "reuse_quiet_window", False):
+                config["reused_quiet_windows"][arm["name"]] = reuse_completed_quiet(previous, destination, config)
     write_json(root / "run.json", config)
     execute_run(oc, config, root)
 
@@ -848,6 +937,8 @@ def main(argv=None):
     sub.set_defaults(function=cleanup)
     sub = commands.add_parser("resume")
     sub.add_argument("--context", required=True)
+    sub.add_argument("--reuse-quiet-window", action="store_true",
+                     help="reuse a completed quiet cycle, then observe only unfinished probe-cycle coverage")
     sub.add_argument("--from-results", required=True)
     sub.add_argument("--results-dir", required=True)
     sub.set_defaults(function=resume)

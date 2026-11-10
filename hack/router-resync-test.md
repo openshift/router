@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 30 offline tests. A 20-route plain comparison completed on OCP
+The harness has 40 offline tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -113,6 +113,15 @@ Probe changes intentionally cause status writes and HAProxy reloads; their
 measurements are separated from the first quiet window. `--probe-interval 0`
 disables them for a fully quiet run. `--cycles 1 --probe-interval 0` is useful
 for a shorter quiet-only run.
+
+Probes run one at a time in a background worker, so a delayed status update does
+not block metrics or resync observation. Status and configuration convergence are
+observed independently. A stage that exceeds `--probe-timeout` is recorded as a
+failed stage with an unknown latency and the timeout bound, and the current probe
+Route is retained in its result. Such failures remain findings; completed
+collection coverage does not imply that every probe passed. API errors still
+stop collection. The summary reports failed probe counts separately from the
+maximum successfully observed latency.
 
 Other controls:
 
@@ -229,6 +238,19 @@ data; pre-observation cumulative CPU for a resumed process is not a new startup
 measurement. Completed arm data is copied and reused, and unstarted arms are
 created normally. Both the source and new harness hashes are recorded. Source
 artifacts and prior incomplete measurements remain untouched.
+
+Add `--reuse-quiet-window` when the interrupted arm already finished its first
+quiet cycle and tail. Resume requires a complete reflector group, metrics on
+both sides of that group, complete bulk admission snapshots, and the original
+pod UID with zero restarts. It copies only the completed quiet samples and
+snapshots, records the collection gap, and waits for the remaining newly
+observed cycle while running probes. Resyncs that occurred during the gap do
+not count. The original interrupted probe results remain in the source
+directory and must still be included when reporting failures. A fresh candidate
+arm receives the same probe collector. Quiet-window reuse changes neither
+image, router configuration, nor workload ownership.
+Probe host sequences continue from the live Route and endpoint changes toggle
+the live address, so the first resumed probe still performs real mutations.
 
 ## Local checks
 
