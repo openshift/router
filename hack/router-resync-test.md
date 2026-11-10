@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 56 offline tests. A 20-route plain comparison completed on OCP
+The harness has 57 offline tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -86,6 +86,8 @@ contain the same RSA-2048 keypair across both arms and all routes, so the test
 varies Secret cardinality without introducing certificate-content differences.
 It does not cover restricted per-Secret informer RBAC, deletion or revocation.
 Generated certificates include wildcard subject names for both workload namespaces.
+External setup creates all Secrets before any Routes, with a phase barrier for
+the API admission cache; bounded workers apply independent batches within a phase.
 
 The externalCertificate API field must already be enabled on the cluster.
 The script verifies this with a server-side dry run and fails with the API

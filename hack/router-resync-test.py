@@ -960,12 +960,37 @@ def summarize(root):
     return report
 
 
-def apply_workload(oc, files, directory, workers):
+def apply_external_workload(oc, files, directory, workers):
+    """Finish Secret creation before sending external Routes to admission."""
+    stages = directory / "creation-stages"
+    stages.mkdir(exist_ok=True)
+    batches = {"Secret": [], "Route": []}
+    for number, path in enumerate(files):
+        objects = json.loads(path.read_text())["items"]
+        setup = [obj for obj in objects if obj["kind"] not in batches]
+        if setup:
+            oc.apply(setup)
+        for kind in batches:
+            selected = [obj for obj in objects if obj["kind"] == kind]
+            if selected:
+                destination = stages / f"{kind.lower()}-{number:04d}.json"
+                write_json(destination, {"apiVersion": "v1", "kind": "List", "items": selected})
+                batches[kind].append(destination)
+    for kind in ("Secret", "Route"):
+        if kind == "Route":
+            # API admission observes Secrets through a watch cache. Keeping
+            # creation phases separate also gives that cache time to catch up.
+            time.sleep(2)
+        apply_workload(oc, batches[kind], directory, workers, creation_stage=kind.lower())
+
+
+def apply_workload(oc, files, directory, workers, creation_stage=None):
     """Apply setup first, then independent batches with bounded concurrency."""
     def applied(count):
-        progress(directory, "creating_workload", batches_applied=count, batches_total=len(files), apply_workers=workers)
+        progress(directory, "creating_workload", batches_applied=count, batches_total=len(files),
+                 apply_workers=workers, creation_stage=creation_stage)
         if count == 1 or count % 10 == 0 or count == len(files):
-            print(f"{utc()} {directory.name}: applied workload batch {count}/{len(files)}", flush=True)
+            print(f"{utc()} {directory.name}: applied {creation_stage or 'workload'} batch {count}/{len(files)}", flush=True)
 
     oc.apply(json.loads(files[0].read_text())["items"])
     applied(1)
@@ -1005,7 +1030,8 @@ def execute_run(oc, config, root):
                     oc.apply([obj for obj in first if obj["kind"] in ("Role", "RoleBinding")]
                              + [next(obj for obj in first if obj["kind"] == "Secret")])
                     check_external_field(oc, arm, config)
-                apply_workload(oc, files, directory, config.get("apply_workers", 1))
+                apply = apply_external_workload if config["mode"] == "external" else apply_workload
+                apply(oc, files, directory, config.get("apply_workers", 1))
                 time.sleep(config["settle_seconds"])
             else:
                 print(f"{utc()} resuming {arm['name']} on its original pod; starting a new observation window", flush=True)

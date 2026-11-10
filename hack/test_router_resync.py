@@ -134,6 +134,30 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(sorted(seen), list(range(5)))
             self.assertEqual(seen[0], 0)
 
+    def test_external_creation_finishes_all_secrets_before_any_route(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            objects = list(HARNESS.workload("test", configuration(mode="external"), "cert", "key"))
+            files = []
+            for index in range(0, len(objects), 3):
+                path = directory / f"batch-{index}.json"
+                HARNESS.write_json(path, {"items": objects[index:index + 3]})
+                files.append(path)
+            seen = []
+            secrets = set()
+            def apply(batch):
+                for obj in batch:
+                    if obj["kind"] == "Route":
+                        self.assertEqual(secrets, {"r-000000", "r-000001", "r-000002"})
+                    if obj["kind"] == "Secret":
+                        secrets.add(obj["metadata"]["name"])
+                    seen.append((obj["kind"], obj["metadata"]["name"]))
+            oc = mock.Mock()
+            oc.apply.side_effect = apply
+            with mock.patch.object(HARNESS.time, "sleep"), mock.patch('sys.stdout', new_callable=io.StringIO):
+                HARNESS.apply_external_workload(oc, files, directory, 2)
+            self.assertCountEqual(seen, [(o["kind"], o["metadata"]["name"]) for o in objects])
+
 
 class EvidenceTests(unittest.TestCase):
     """Avoid treating elapsed time, absent data, or default admission as proof."""
