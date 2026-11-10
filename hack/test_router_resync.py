@@ -251,6 +251,46 @@ go_invalid NaN
         patches = [c for c in oc.run.call_args_list if c.args[:2] == ("patch", "endpointslice")]
         self.assertEqual(json.loads(patches[0].args[-1])["endpoints"][0]["addresses"], ["192.0.2.10"])
 
+    def test_probe_retries_transient_exec_error_and_records_transport_delay(self):
+        oc = mock.Mock()
+        oc.get.return_value = {"status": {"ingress": [{"routerName": "resync-test",
+            "host": "probe-1.test.example.test", "conditions": [{"type": "Admitted", "status": "True"}]}]}}
+        failed = []
+        def run(*args):
+            if args[0] == "exec" and not failed:
+                failed.append(True)
+                raise RuntimeError("Unable to connect to the server: context deadline exceeded")
+            return ""
+        oc.run.side_effect = run
+        with mock.patch.object(HARNESS, "wait_until", side_effect=lambda predicate, *args: self.assertTrue(predicate())), \
+             mock.patch.object(HARNESS.time, "sleep"):
+            result = HARNESS.probe(oc, {"namespace": "test"}, "pod", 1, 120)
+        self.assertEqual(result["failed_stages"], [])
+        self.assertEqual(len(result["transport_errors"]), 1)
+        self.assertTrue(result["transport_errors"][0]["will_retry"])
+
+    def test_exhausted_probe_transport_is_unknown_with_bounded_attempts(self):
+        oc = mock.Mock()
+        oc.get.side_effect = RuntimeError("context deadline exceeded")
+        with mock.patch.object(HARNESS.time, "sleep"):
+            result = HARNESS.probe(oc, {"namespace": "test"}, "pod", 1, 120)
+        self.assertEqual(oc.get.call_count, 3)
+        oc.run.assert_not_called()
+        self.assertEqual(len(result["failed_stages"]), 3)
+        self.assertEqual(len(result["transport_errors"]), 3)
+        self.assertFalse(result["transport_errors"][-1]["will_retry"])
+        self.assertIn("transport_error", result)
+        self.assertNotIn("timeout_seconds", result)
+        self.assertEqual(result["timed_out_stages"], [])
+
+    def test_permission_error_is_not_retried_or_marked_as_transient(self):
+        function = mock.Mock(side_effect=RuntimeError("forbidden"))
+        events = []
+        with self.assertRaisesRegex(RuntimeError, "forbidden"):
+            HARNESS.probe_request(function, "get route", events)
+        function.assert_called_once()
+        self.assertEqual(events, [])
+
     def test_summary_separates_probe_reloads_and_marks_incomplete_arms(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -496,7 +536,7 @@ class StreamTests(unittest.TestCase):
 class MeasurementTests(unittest.TestCase):
     """Exercise the observation loop without a cluster or real waiting."""
 
-    def measurement(self, directory, emit_markers, probe_delay=0, probe_failure=False, reused_quiet=False):
+    def measurement(self, directory, emit_markers, probe_delay=0, probe_failure=False, reused_quiet=False, metric_timeouts=0):
         config = configuration(count=1, settle_seconds=1, sample_seconds=1, tail_seconds=1,
                                resync_seconds=4, probe_interval=1)
         arm = dict(name="baseline", namespace="test", deployment="test", image="base")
@@ -550,6 +590,13 @@ class MeasurementTests(unittest.TestCase):
         response.__enter__.return_value.read.side_effect = lambda: (
             f"process_cpu_seconds_total {clock[0] - 1000}\n"
             "template_router_reload_seconds_count 1\n").encode()
+        remaining_timeouts = [metric_timeouts]
+        def open_metrics(*args, **kwargs):
+            if remaining_timeouts[0]:
+                remaining_timeouts[0] -= 1
+                sleep(1)
+                raise TimeoutError("timed out")
+            return response
         probe = mock.Mock(side_effect=lambda *args: {"status_seconds": 0.1, "route_config_seconds": 0.2,
                                                     "endpoint_config_seconds": 0.3, "started_epoch": clock[0],
                                                     "failed_stages": ["status_seconds"] if probe_failure else []})
@@ -564,7 +611,7 @@ class MeasurementTests(unittest.TestCase):
         with mock.patch.object(HARNESS.time, "time", side_effect=lambda: clock[0]), \
              mock.patch.object(HARNESS.time, "monotonic", side_effect=lambda: clock[0]), \
              mock.patch.object(HARNESS.time, "sleep", side_effect=sleep), \
-             mock.patch.object(HARNESS.urllib.request, "urlopen", return_value=response), \
+             mock.patch.object(HARNESS.urllib.request, "urlopen", side_effect=open_metrics), \
              mock.patch.object(HARNESS, "probe", probe), \
              mock.patch.object(HARNESS, "ThreadPoolExecutor", return_value=executor), \
              mock.patch("sys.stdout", new_callable=io.StringIO):
@@ -626,6 +673,20 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(len([s for s in HARNESS.json_lines(directory / "samples.jsonl") if s["phase"] == "quiet"]), 2)
             self.assertTrue((directory / "routes-resume.json").exists())
             self.assertIn("reused completed quiet window", (directory / "metric-gaps.jsonl").read_text())
+
+    def test_brief_metrics_timeouts_are_recorded_without_aborting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            self.measurement(directory, True, metric_timeouts=2)
+            self.assertEqual(len(HARNESS.json_lines(directory / "metric-gaps.jsonl")), 2)
+            self.assertTrue(json.loads((directory / "coverage.json").read_text())["completed"])
+
+    def test_continuous_missing_metrics_cannot_bypass_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with self.assertRaisesRegex(RuntimeError, "only 0 Route resyncs observed"):
+                self.measurement(directory, True, metric_timeouts=1000)
+            self.assertFalse((directory / "coverage.json").exists())
 
 
 if __name__ == "__main__":

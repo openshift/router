@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 40 offline tests. A 20-route plain comparison completed on OCP
+The harness has 45 offline tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -119,9 +119,18 @@ not block metrics or resync observation. Status and configuration convergence ar
 observed independently. A stage that exceeds `--probe-timeout` is recorded as a
 failed stage with an unknown latency and the timeout bound, and the current probe
 Route is retained in its result. Such failures remain findings; completed
-collection coverage does not imply that every probe passed. API errors still
-stop collection. The summary reports failed probe counts separately from the
-maximum successfully observed latency.
+collection coverage does not imply that every probe passed. Transient connection
+errors in probe reads and idempotent patches get at most three attempts, with
+each failure recorded in `transport_errors`. Exhausted transport attempts mark
+the affected probe stages unknown rather than ending metrics collection;
+authorization and other permanent API errors still stop collection. Transport
+failures are distinct from router convergence timeouts, and retried timings
+include connection delay. The summary reports failed probe counts separately
+from maximum successfully observed latency. Metrics requests use a five-second
+timeout so a stalled connection can be replaced without a thirty-second wait.
+An active forward is replaced after three consecutive request timeouts, avoiding
+reconnection churn during a short stall. The overall observation deadline still
+applies when metrics remain unavailable; absent samples cannot imply coverage.
 
 Other controls:
 

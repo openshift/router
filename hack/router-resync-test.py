@@ -421,58 +421,101 @@ def check_external_field(oc, arm, config):
         raise RuntimeError("API server did not preserve spec.tls.externalCertificate; the feature must already be enabled")
 
 
+class ProbeTransportUnavailable(RuntimeError):
+    """Mark a probe as unobservable after bounded transient transport retries."""
+
+
+def probe_request(function, operation, events):
+    """Retry only transient errors for the probe's reads and idempotent patches."""
+    transient = ("context deadline exceeded", "connection reset by peer", "connection refused",
+                 "i/o timeout", "tls handshake timeout", "unexpected eof", "client connection lost",
+                 "server is currently unable to handle the request")
+    for attempt in range(3):
+        try:
+            return function()
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            if not isinstance(error, subprocess.TimeoutExpired) and not any(reason in str(error).lower() for reason in transient):
+                raise
+            events.append({"time": utc(), "operation": operation, "attempt": attempt + 1,
+                           "will_retry": attempt < 2, "error": str(error)})
+            if attempt == 2:
+                raise ProbeTransportUnavailable(f"{operation}: transient transport failed after three attempts") from error
+            time.sleep(1)
+
+
 def probe(oc, arm, pod_name, sequence, timeout):
-    """Measure status and persisted configuration propagation, without live backends."""
+    """Measure propagation while separating transport loss from router timeouts."""
     namespace = arm["namespace"]
     host = f"probe-{sequence}.{namespace}.example.test"
-    endpoints = oc.get("endpointslice", "probe", "-n", namespace).get("endpoints", [])
-    addresses = {address for endpoint in endpoints for address in endpoint.get("addresses", [])}
-    address = "192.0.2.10" if "192.0.2.11" in addresses else "192.0.2.11"
-    started = time.time()
-    oc.run("patch", "route", "probe", "-n", namespace, "--type=merge", "-p", json.dumps({"spec": {"host": host}}))
+    stages = ("status_seconds", "route_config_seconds", "endpoint_config_seconds")
+    result = {"started_epoch": time.time(), "sequence": sequence, "transport_errors": [],
+              "timed_out_stages": [], **dict.fromkeys(stages)}
+    status = None
 
-    def observed(predicate, description, stage_start):
+    def read(*args):
+        return probe_request(lambda: oc.get(*args), "get " + args[0], result["transport_errors"])
+
+    def run(*args):
+        return probe_request(lambda: oc.run(*args), " ".join(args[:2]), result["transport_errors"])
+
+    def observed(predicate, description, stage_start, stage):
         try:
             wait_until(predicate, timeout, description, 0.5)
             return time.time() - stage_start
         except ObservationTimeout:
+            result["timed_out_stages"].append(stage)
             return None
 
     def configured(value, filename):
         # Arguments are passed directly to grep; hosts/IPs are never shell code.
         try:
-            oc.run("exec", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--",
-                   "grep", "-F", "-q", "--", value, filename)
+            run("exec", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--",
+                "grep", "-F", "-q", "--", value, filename)
             return True
         except RuntimeError as error:
             if "exit code 1" in str(error):
                 return False
             raise
 
-    # HAProxy's host maps contain Go regexp.QuoteMeta output, so dots in
-    # these DNS hostnames are escaped rather than stored as literal dots.
-    map_host = host.replace(".", "\\.")
-    # Status can be suppressed by the contention tracker while configuration
-    # still converges. Observe both independently and retain a timeout as data.
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        status = executor.submit(observed, lambda: admitted(oc.get("route", "probe", "-n", namespace), host),
-                                 "probe route status", started)
-        route_seconds = observed(lambda: configured(map_host, "/var/lib/haproxy/conf/os_http_be.map"),
-                                 "probe host map", started)
-        endpoint_start = time.time()
-        oc.run("patch", "endpointslice", "probe", "-n", namespace, "--type=merge", "-p",
-               json.dumps({"endpoints": [{"addresses": [address], "conditions": {"ready": True}}]}))
-        endpoint_seconds = observed(lambda: configured(address + ":8080", "/var/lib/haproxy/conf/haproxy.config"),
-                                    "probe endpoint configuration", endpoint_start)
-        status_seconds = status.result()
-    result = {"time": utc(), "started_epoch": started, "sequence": sequence,
-              "status_seconds": status_seconds, "route_config_seconds": route_seconds,
-              "endpoint_config_seconds": endpoint_seconds}
-    result["failed_stages"] = [name for name in ("status_seconds", "route_config_seconds", "endpoint_config_seconds")
-                               if result[name] is None]
-    if result["failed_stages"]:
+    try:
+        endpoints = read("endpointslice", "probe", "-n", namespace).get("endpoints", [])
+        addresses = {address for endpoint in endpoints for address in endpoint.get("addresses", [])}
+        address = "192.0.2.10" if "192.0.2.11" in addresses else "192.0.2.11"
+        started = time.time()
+        result["started_epoch"] = started
+        run("patch", "route", "probe", "-n", namespace, "--type=merge", "-p", json.dumps({"spec": {"host": host}}))
+        # Status can be suppressed while configuration still converges. The
+        # separate status worker preserves both observations independently.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            status = executor.submit(observed, lambda: admitted(read("route", "probe", "-n", namespace), host),
+                                     "probe route status", started, "status_seconds")
+            # HAProxy host maps contain regexp-escaped DNS names.
+            result["route_config_seconds"] = observed(
+                lambda: configured(host.replace(".", "\\."), "/var/lib/haproxy/conf/os_http_be.map"),
+                "probe host map", started, "route_config_seconds")
+            endpoint_start = time.time()
+            run("patch", "endpointslice", "probe", "-n", namespace, "--type=merge", "-p",
+                json.dumps({"endpoints": [{"addresses": [address], "conditions": {"ready": True}}]}))
+            result["endpoint_config_seconds"] = observed(
+                lambda: configured(address + ":8080", "/var/lib/haproxy/conf/haproxy.config"),
+                "probe endpoint configuration", endpoint_start, "endpoint_config_seconds")
+    except ProbeTransportUnavailable as error:
+        result["transport_error"] = str(error)
+    finally:
+        if status is not None:
+            try:
+                result["status_seconds"] = status.result()
+            except ProbeTransportUnavailable as error:
+                result["transport_error"] = str(error)
+    result["failed_stages"] = [name for name in stages if result[name] is None]
+    if result["timed_out_stages"]:
         result["timeout_seconds"] = timeout
-        result["route_at_timeout"] = oc.get("route", "probe", "-n", namespace)
+    if result["failed_stages"] and not result.get("transport_error"):
+        try:
+            result["route_at_timeout"] = read("route", "probe", "-n", namespace)
+        except ProbeTransportUnavailable as error:
+            result["snapshot_error"] = str(error)
+    result["time"] = utc()
     return result
 
 
@@ -591,17 +634,29 @@ def measure(oc, arm, config, directory):
         carried_events = reused_quiet["route_resyncs"] if reused_quiet else []
         events = []
         restarts = [[], [], []]
+        metric_failures = 0
         while True:
             tick = time.monotonic()
+            if time.time() > deadline:
+                raise RuntimeError(f"only {len(events)} Route resyncs observed before timeout; no timing-based pass is inferred")
             reconnect_streams(oc, processes, commands, streams, directory, port, restarts)
             try:
-                with urllib.request.urlopen(request, timeout=30) as response:
+                with urllib.request.urlopen(request, timeout=5) as response:
                     metrics = parse_metrics(response.read().decode())
             except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
-                append_json(directory / "metric-gaps.jsonl", {"time": utc(), "error": str(error)})
+                metric_failures += 1
+                append_json(directory / "metric-gaps.jsonl", {"time": utc(), "error": str(error),
+                            "consecutive_failures": metric_failures})
+                timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
+                # A stalled HTTP request does not prove that the forwarding
+                # process is dead. Avoid cycling healthy forwards every five
+                # seconds during a brief connection stall.
+                if timed_out and processes[2].poll() is None and metric_failures % 3:
+                    continue
                 stop(processes[2])
                 reconnect_streams(oc, processes, commands, streams, directory, port, restarts)
                 continue
+            metric_failures = 0
             if "process_cpu_seconds_total" not in metrics or "template_router_reload_seconds_count" not in metrics:
                 raise RuntimeError("required process/reload metrics are missing")
             events = carried_events + [e for e in resyncs((directory / "router.log").read_text()) if e["epoch"] >= observation_start]
@@ -720,6 +775,7 @@ def summarize(root):
             "bulk_route_versions_changed_in_quiet_window": changes,
             "probe_count": len(probes),
             "failed_probe_count": sum(bool(p.get("failed_stages")) for p in probes),
+            "probe_transport_error_count": sum(len(p.get("transport_errors", [])) for p in probes),
             "observer_reconnections": len(json_lines(directory / "stream-restarts.jsonl")),
             "metric_gap_count": len(json_lines(directory / "metric-gaps.jsonl")),
             "max_probe_seconds": {key: max((p[key] for p in probes if p.get(key) is not None), default=None)
