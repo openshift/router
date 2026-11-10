@@ -139,6 +139,9 @@ python3 hack/router-resync-test.py summarize \
 
 Artifacts include:
 
+- `progress.json` in each arm, recording workload creation, admission progress,
+  and observation coverage. For multi-hour runs, use a persistent results
+  directory outside `/tmp` and keep the machine running through collection.
 - Cluster version, FeatureGates, node configuration, image digests, pod state,
   and supplied source identifiers.
 - Startup wall time including scheduling/pull, container-start-to-readiness time,

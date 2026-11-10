@@ -40,6 +40,11 @@ def append_json(path, value):
         stream.write(json.dumps(value) + "\n")
 
 
+def progress(directory, phase, **fields):
+    """Persist the current stage so an interrupted run can be diagnosed."""
+    write_json(directory / "progress.json", {"time": utc(), "phase": phase, **fields})
+
+
 def epoch(timestamp):
     """Convert a Kubernetes RFC3339 timestamp to Unix seconds."""
     return datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp()
@@ -450,6 +455,7 @@ def measure(oc, arm, config, directory):
     try:
         started = time.time()
         objects = json.loads((directory / "router.json").read_text())["items"]
+        progress(directory, "starting_router")
         oc.apply(objects)
         oc.run("rollout", "status", "deployment/" + arm["deployment"], "-n", ROUTER_NAMESPACE,
                "--request-timeout=0", f"--timeout={config['startup_timeout']}s", timeout=config["startup_timeout"] + 30)
@@ -468,8 +474,13 @@ def measure(oc, arm, config, directory):
             output, errors = (directory / filename).open("w"), (directory / (filename + ".stderr")).open("w")
             streams.extend([output, errors])
             processes.append(oc.spawn(command, output, errors))
-        wait_until(lambda: len(routes := oc.get("routes", "-n", arm["namespace"], "-l", "workload=bulk")["items"]) == config["count"]
-                   and all(admitted(r) for r in routes), config["startup_timeout"], "all test routes admitted", 5)
+        def all_admitted():
+            routes = oc.get("routes", "-n", arm["namespace"], "-l", "workload=bulk")["items"]
+            accepted = sum(admitted(route) for route in routes)
+            progress(directory, "waiting_for_admission", routes=len(routes), admitted=accepted, expected=config["count"])
+            return len(routes) == config["count"] and accepted == config["count"]
+
+        wait_until(all_admitted, config["startup_timeout"], "all test routes admitted", 5)
         time.sleep(config["settle_seconds"])
         forward_log = directory / "port-forward.log"
         output, errors = forward_log.open("w"), (directory / "port-forward.stderr").open("w")
@@ -483,6 +494,7 @@ def measure(oc, arm, config, directory):
         snapshot_routes(oc, arm, directory / "routes-before.json")
         snapshot_cgroup(oc, pod_name, directory / "cgroup-before.json")
         observation_start = time.time()
+        progress(directory, "observing", started_epoch=observation_start)
         write_json(directory / "observation.json", {"started_epoch": observation_start, "time": utc()})
         deadline = observation_start + config["resync_seconds"] * (config["cycles"] + 1) + config["tail_seconds"] + 300
         last_probe, sequence, last_heartbeat = 0, 0, 0
@@ -511,6 +523,7 @@ def measure(oc, arm, config, directory):
                 append_json(directory / "probes.jsonl", probe(oc, arm, pod_name, sequence, config["probe_timeout"]))
                 last_probe = time.time()
             if now - last_heartbeat >= 60:
+                progress(directory, "observing", resyncs=len(events), required=config["cycles"], measurement_phase=phase)
                 print(f"{utc()} {arm['name']}: {len(events)}/{config['cycles']} observed Route resyncs; phase={phase}", flush=True)
                 last_heartbeat = now
                 current = pod(oc, arm)
@@ -529,6 +542,7 @@ def measure(oc, arm, config, directory):
         write_json(directory / "pod-end.json", pod(oc, arm))
         write_json(directory / "coverage.json", {"route_resyncs": events, "quiet_end_epoch": quiet_end,
                                                 "completed": True, "finished": utc()})
+        progress(directory, "completed", resyncs=len(events))
     finally:
         for process in processes:
             stop(process)
@@ -621,8 +635,11 @@ def run(args):
             oc.apply(first[:1])
             if args.mode == "external":
                 check_external_field(oc, arm, config)
-            for manifest in files:
+            for index, manifest in enumerate(files, 1):
                 oc.apply(json.loads(manifest.read_text())["items"])
+                progress(directory, "creating_workload", batches_applied=index, batches_total=len(files))
+                if index == 1 or index % 10 == 0 or index == len(files):
+                    print(f"{utc()} {arm['name']}: applied workload batch {index}/{len(files)}", flush=True)
             time.sleep(config["settle_seconds"])
             measure(oc, arm, config, directory)
             # Only one standalone router is active at a time. Keep manifests and
