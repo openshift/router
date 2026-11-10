@@ -33,6 +33,18 @@ def configuration(**overrides):
 class ManifestTests(unittest.TestCase):
     """Exercise generated API objects rather than relying on a cluster."""
 
+    def test_generated_certificate_matches_both_workload_namespaces(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            HARNESS.create_certificate(root, ["first", "second"], "tls")
+            for host in ("r-000000.first.example.test", "probe-2.second.example.test"):
+                result = subprocess.run(["openssl", "x509", "-in", str(root / "tls.crt"),
+                                         "-noout", "-checkhost", host], capture_output=True, text=True, check=True)
+                self.assertIn("does match certificate", result.stdout)
+            result = subprocess.run(["openssl", "x509", "-in", str(root / "tls.crt"),
+                                     "-noout", "-checkhost", "wrong.example.test"], capture_output=True, text=True)
+            self.assertIn("does NOT match", result.stdout)
+
     def test_plain_workload_has_no_certificates_or_secret_rbac(self):
         objects = list(HARNESS.workload("rr-unit-baseline", configuration()))
         self.assertEqual(sum(o["kind"] == "Route" for o in objects), 4)

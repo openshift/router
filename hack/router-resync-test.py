@@ -193,6 +193,17 @@ def infrastructure(arm, config):
     return [policy, deployment]
 
 
+def create_certificate(root, namespaces, stem):
+    """Generate a certificate valid for both arms without exposing its key."""
+    subject_names = ",".join(f"DNS:*.{namespace}.example.test" for namespace in namespaces)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes",
+                    "-days", "7", "-subj", "/CN=resync.example.test", "-addext",
+                    "subjectAltName=" + subject_names, "-keyout", str(root / f"{stem}.key"),
+                    "-out", str(root / f"{stem}.crt")], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return (root / f"{stem}.crt").read_text(), (root / f"{stem}.key").read_text()
+
+
 def render(args):
     """Create inspectable manifests without contacting a cluster."""
     root = Path(args.results_dir).resolve()
@@ -210,10 +221,10 @@ def render(args):
                       for name in args.order.split(",")]
     cert = key = ""
     if args.mode != "plain":
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes",
-                        "-days", "7", "-subj", "/CN=resync.example.test", "-keyout", str(root / "tls.key"),
-                        "-out", str(root / "tls.crt")], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        cert, key = (root / "tls.crt").read_text(), (root / "tls.key").read_text()
+        namespaces = [arm["namespace"] for arm in config["arms"]]
+        cert, key = create_certificate(root, namespaces, "tls")
+        if args.mode == "external":
+            create_certificate(root, namespaces, "tls-rotation")
     for arm in config["arms"]:
         directory = root / arm["name"]
         directory.mkdir()
