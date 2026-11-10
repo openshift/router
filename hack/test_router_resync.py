@@ -170,6 +170,17 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "cannot distinguish"):
             HARNESS.resyncs(log)
 
+    def test_resync_samples_bracket_the_entire_shared_group(self):
+        event = {"epoch": 100.4, "first_marker_epoch": 100, "last_marker_epoch": 100.4}
+        self.assertTrue(HARNESS.resync_has_samples(event, [99, 100.2, 101], 2))
+        self.assertFalse(HARNESS.resync_has_samples(event, [100.2, 101], 2))
+
+    def test_markers_inside_a_metrics_gap_are_not_observed_cycles(self):
+        event = {"epoch": 1000}
+        self.assertFalse(HARNESS.resync_has_samples(event, [980, 1020], 2))
+        self.assertFalse(HARNESS.resync_has_samples(event, [999, 1000], 2))
+        self.assertTrue(HARNESS.resync_has_samples(event, [999, 1001], 2))
+
     def test_metrics_preserve_labels_and_unknown_values(self):
         metrics = HARNESS.parse_metrics('''# HELP ignored
 process_cpu_seconds_total 2.5
@@ -523,6 +534,50 @@ class StreamTests(unittest.TestCase):
                 HARNESS.reconnect_streams(oc, processes, [['logs'], ['get'], ['port-forward', ':1936']], streams, directory, '12345', [[], [], []])
             self.assertEqual(oc.spawn.call_args.args[0][-1], '12345:1936')
 
+    def test_port_forward_startup_failures_retry_and_remain_bounded(self):
+        for outcomes in (("exit", "listen"), ("hang", "listen"), ("exit", "exit", "exit")):
+            with self.subTest(outcomes=outcomes), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                processes = [mock.Mock(), mock.Mock(), mock.Mock()]
+                for process in processes:
+                    process.poll.return_value = None
+                processes[2].poll.return_value = 1
+                oc, spawned = mock.Mock(), []
+                def spawn(command, output, errors):
+                    outcome = outcomes[len(spawned)]
+                    process = mock.Mock()
+                    process.poll.return_value = 1 if outcome == "exit" else None
+                    spawned.append((process, outcome))
+                    if outcome == "listen":
+                        output.write('Forwarding from 127.0.0.1:12345 -> 1936\n')
+                        output.flush()
+                    return process
+                oc.spawn.side_effect = spawn
+                def wait(predicate, *args):
+                    if not predicate():
+                        raise HARNESS.ObservationTimeout("startup hung")
+                with (directory / "port-forward.log").open('w') as output, \
+                     mock.patch.object(HARNESS.time, "time", return_value=100), \
+                     mock.patch.object(HARNESS.time, "sleep"), \
+                     mock.patch.object(HARNESS, "wait_until", side_effect=wait):
+                    # A previous process's listening line must not mask a failed startup.
+                    output.write('Forwarding from 127.0.0.1:12345 -> 1936\n')
+                    output.flush()
+                    streams = [io.StringIO() for _ in range(4)] + [output, io.StringIO()]
+                    args = (oc, processes, [['logs'], ['get'], ['port-forward', ':1936']], streams, directory, '12345', [[], [], []])
+                    if outcomes[-1] == "exit":
+                        with self.assertRaisesRegex(RuntimeError, "repeatedly stopped"):
+                            HARNESS.reconnect_streams(*args)
+                    else:
+                        HARNESS.reconnect_streams(*args)
+                self.assertEqual(oc.spawn.call_count, len(outcomes))
+                self.assertEqual(len(HARNESS.json_lines(directory / "stream-startup-failures.jsonl")),
+                                 sum(outcome != "listen" for outcome in outcomes))
+                for process, outcome in spawned:
+                    if outcome == "hang":
+                        process.terminate.assert_called_once()
+                self.assertTrue(all(call.args[0][-1] == '12345:1936' for call in oc.spawn.call_args_list))
+
     def test_resume_refuses_a_replaced_pod_before_redeployment(self):
         with tempfile.TemporaryDirectory() as temporary:
             oc = mock.Mock()
@@ -687,6 +742,15 @@ class MeasurementTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "only 0 Route resyncs observed"):
                 self.measurement(directory, True, metric_timeouts=1000)
             self.assertFalse((directory / "coverage.json").exists())
+
+    def test_group_without_bracketing_metrics_cannot_complete_coverage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with self.assertRaisesRegex(RuntimeError, "only 1 Route resyncs observed"):
+                self.measurement(directory, True, metric_timeouts=6)
+            self.assertFalse((directory / "coverage.json").exists())
+            gaps = HARNESS.json_lines(directory / "resync-observation-gaps.jsonl")
+            self.assertEqual([g["event"]["epoch"] for g in gaps], [1004])
 
 
 if __name__ == "__main__":

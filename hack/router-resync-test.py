@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import hashlib
@@ -313,6 +314,15 @@ def resyncs(log_text):
     return sorted(events, key=lambda event: event["epoch"])
 
 
+def resync_has_samples(event, timestamps, sample_seconds):
+    """Require nearby metrics before and after the entire reflector group."""
+    first = event.get("first_marker_epoch", event["epoch"])
+    last = event.get("last_marker_epoch", event["epoch"])
+    before, after = bisect_left(timestamps, first) - 1, bisect_right(timestamps, last)
+    near = max(10, sample_seconds * 3)
+    return before >= 0 and after < len(timestamps) and first - timestamps[before] <= near and timestamps[after] - last <= near
+
+
 class ObservationTimeout(RuntimeError):
     """Distinguish an unobserved result from an API or process failure."""
 
@@ -526,35 +536,49 @@ def reconnect_streams(oc, processes, commands, streams, directory, port, restart
         code = process.poll()
         if code is None:
             continue
-        now = time.time()
-        recent = [stamp for stamp in restarts[index] if now - stamp < 60]
-        if len(recent) >= 3:
-            raise RuntimeError(f"{names[index]} repeatedly stopped; inspect its stderr and stream-restarts.jsonl")
-        restarts[index] = recent + [now]
-        command = list(commands[index])
-        gap = {"time": utc(), "epoch": now, "stream": names[index], "exit_code": code,
-               "event_gap_possible": index == 1}
-        if index == 0:
-            for line in reversed((directory / "router.log").read_text().splitlines()):
-                try:
-                    timestamp = line.split()[0]
-                    epoch(timestamp)
-                except (ValueError, IndexError):
-                    continue
-                command.append("--since-time=" + timestamp)
-                gap["since_time"] = timestamp
+        while True:
+            now = time.time()
+            recent = [stamp for stamp in restarts[index] if now - stamp < 60]
+            if len(recent) >= 3:
+                raise RuntimeError(f"{names[index]} repeatedly stopped; inspect its stderr and stream-restarts.jsonl")
+            restarts[index] = recent + [now]
+            command = list(commands[index])
+            gap = {"time": utc(), "epoch": now, "stream": names[index], "exit_code": code,
+                   "event_gap_possible": index == 1}
+            if index == 0:
+                for line in reversed((directory / "router.log").read_text().splitlines()):
+                    try:
+                        timestamp = line.split()[0]
+                        epoch(timestamp)
+                    except (ValueError, IndexError):
+                        continue
+                    command.append("--since-time=" + timestamp)
+                    gap["since_time"] = timestamp
+                    break
+            if index == 2:
+                command[-1] = str(port) + ":1936"
+                offset = (directory / "port-forward.log").stat().st_size
+            processes[index] = oc.spawn(command, streams[index * 2], streams[index * 2 + 1])
+            append_json(directory / "stream-restarts.jsonl", gap)
+            if index != 2:
                 break
-        if index == 2:
-            command[-1] = str(port) + ":1936"
-            offset = (directory / "port-forward.log").stat().st_size
-        processes[index] = oc.spawn(command, streams[index * 2], streams[index * 2 + 1])
-        append_json(directory / "stream-restarts.jsonl", gap)
-        if index == 2:
             def listening():
                 with (directory / "port-forward.log").open() as output:
                     output.seek(offset)
                     return f"Forwarding from 127.0.0.1:{port}" in output.read()
-            wait_until(listening, 30, "reconnected metrics port forward", 0.2)
+            failure = "process exited before listening"
+            try:
+                wait_until(lambda: listening() or processes[index].poll() is not None,
+                           30, "reconnected metrics port forward", 0.2)
+            except ObservationTimeout:
+                failure = "startup deadline exceeded"
+            if listening():
+                break
+            append_json(directory / "stream-startup-failures.jsonl", {"time": utc(), "stream": names[index],
+                        "reason": failure, "exit_code": processes[index].poll()})
+            stop(processes[index])
+            code = processes[index].poll()
+            time.sleep(1)
 
 
 def measure(oc, arm, config, directory):
@@ -635,6 +659,9 @@ def measure(oc, arm, config, directory):
         events = []
         restarts = [[], [], []]
         metric_failures = 0
+        sample_times = []
+        excluded_groups = set()
+        extended_deadline = False
         while True:
             tick = time.monotonic()
             if time.time() > deadline:
@@ -659,12 +686,24 @@ def measure(oc, arm, config, directory):
             metric_failures = 0
             if "process_cpu_seconds_total" not in metrics or "template_router_reload_seconds_count" not in metrics:
                 raise RuntimeError("required process/reload metrics are missing")
-            events = carried_events + [e for e in resyncs((directory / "router.log").read_text()) if e["epoch"] >= observation_start]
+            candidates = [e for e in resyncs((directory / "router.log").read_text()) if e["epoch"] >= observation_start]
             now = time.time()
             # Keep the first observed cycle quiet, including its tail. Later
             # cycles include probes, whose reloads are expected and separated.
             phase = "probes" if quiet_end is not None and config["probe_interval"] else "quiet"
             append_json(directory / "samples.jsonl", {"time": utc(), "epoch": now, "phase": phase, "metrics": metrics})
+            sample_times.append(now)
+            events = carried_events + [e for e in candidates if resync_has_samples(e, sample_times, config["sample_seconds"])]
+            for event in candidates:
+                if now > event["epoch"] + max(10, config["sample_seconds"] * 3) and event not in events and event["epoch"] not in excluded_groups:
+                    excluded_groups.add(event["epoch"])
+                    append_json(directory / "resync-observation-gaps.jsonl", {"time": utc(), "event": event,
+                                "reason": "metrics did not bracket the complete reflector group"})
+                    # Allow one extra interval to replace an unobserved cycle,
+                    # while keeping sustained collection failures bounded.
+                    if not extended_deadline:
+                        deadline += config["resync_seconds"]
+                        extended_deadline = True
             if events and quiet_end is None and now >= events[0]["epoch"] + config["tail_seconds"]:
                 quiet_end = now
                 snapshot_routes(oc, arm, directory / "routes-quiet-end.json")
@@ -700,6 +739,7 @@ def measure(oc, arm, config, directory):
             raise RuntimeError("router pod was replaced or restarted at measurement completion")
         write_json(directory / "coverage.json", {"route_resyncs": events, "quiet_end_epoch": quiet_end,
                                                 "completed": True, "finished": utc(),
+                                                "excluded_resyncs": sorted(excluded_groups),
                                                 "reused_quiet_window": reused_quiet})
         progress(directory, "completed", resyncs=len(events))
     finally:
@@ -777,6 +817,8 @@ def summarize(root):
             "failed_probe_count": sum(bool(p.get("failed_stages")) for p in probes),
             "probe_transport_error_count": sum(len(p.get("transport_errors", [])) for p in probes),
             "observer_reconnections": len(json_lines(directory / "stream-restarts.jsonl")),
+            "observer_startup_failures": len(json_lines(directory / "stream-startup-failures.jsonl")),
+            "unobserved_resync_groups": len(json_lines(directory / "resync-observation-gaps.jsonl")),
             "metric_gap_count": len(json_lines(directory / "metric-gaps.jsonl")),
             "max_probe_seconds": {key: max((p[key] for p in probes if p.get(key) is not None), default=None)
                                   for key in ("status_seconds", "route_config_seconds", "endpoint_config_seconds")},
@@ -878,9 +920,7 @@ def reuse_completed_quiet(previous, destination, config):
     if not events:
         raise RuntimeError("cannot reuse quiet window: no complete observed group and tail")
     event = events[0]
-    near = max(10, config["sample_seconds"] * 3)
-    if not any(event["epoch"] - near <= s["epoch"] < event["epoch"] for s in samples) or not any(
-            event["epoch"] <= s["epoch"] <= event["epoch"] + near for s in samples):
+    if not resync_has_samples(event, [s["epoch"] for s in samples], config["sample_seconds"]):
         raise RuntimeError("cannot reuse quiet window: metrics do not bracket the resync")
     for name in ("routes-before.json", "routes-quiet-end.json"):
         routes = json.loads((previous / name).read_text())["items"]

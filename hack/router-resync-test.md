@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 45 offline tests. A 20-route plain comparison completed on OCP
+The harness has 49 offline tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -103,6 +103,10 @@ groups with one marker per active reflector count as a cycle. Partial initial
 groups are skipped, and differing periods under one name are rejected as
 ambiguous. This avoids counting Service and EndpointSlice markers as additional
 Route cycles.
+Metrics must bracket the entire group within the greater of ten seconds or
+three sample intervals. A marker inside a larger collection gap is excluded and
+recorded in `resync-observation-gaps.jsonl`. One additional interval is allowed
+to replace an excluded group; sustained missing coverage still times out.
 Markers establish that replay started; they do not prove every downstream
 handler finished at the marker timestamp.
 
@@ -211,6 +215,11 @@ duplicate lines at that boundary do not count as extra resyncs. Route watch
 reconnection can have a gap, so before/after resource versions remain the check
 for unchanged bulk objects. Metrics transport gaps are separately recorded in
 `metric-gaps.jsonl`; sampled peaks spanning a gap are lower-resolution evidence.
+Port-forward startup failures are detected when the replacement process exits,
+or after its startup deadline. They are recorded in
+`stream-startup-failures.jsonl` and retried within the same bound of three
+reconnections per minute. A previous process's listening line cannot satisfy
+the new process's readiness check.
 
 ## Cleanup and interruption
 
