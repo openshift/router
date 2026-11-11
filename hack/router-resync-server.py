@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import time
 
 
 def save(path, value):
@@ -71,6 +72,30 @@ def resume_command(source, destination, stage, images):
             "--results-dir", str(destination)]
 
 
+def predecessor_complete(job, expected):
+    """Require the exact owned predecessor to succeed before another router starts."""
+    if job["metadata"]["uid"] != expected["uid"] or job["metadata"].get("labels", {}).get(
+            "router-resync-controller") != expected["namespace"]:
+        raise RuntimeError("preceding Job identity or ownership changed")
+    conditions = job.get("status", {}).get("conditions", [])
+    if any(c["type"] == "Failed" and c["status"] == "True" for c in conditions):
+        raise RuntimeError("preceding test Job failed; no subsequent router will be started")
+    return any(c["type"] == "Complete" and c["status"] == "True" for c in conditions)
+
+
+def stage_options(stage):
+    """Keep each workload's interval, cycle count and observation timings explicit."""
+    defaults = {"cycles": 3, "sample_seconds": 1, "settle_seconds": 15, "tail_seconds": 10,
+                "probe_interval": 1, "probe_timeout": 30, "startup_timeout": 1800, "apply_workers": 12}
+    options = []
+    for name, default in defaults.items():
+        value = stage.get(name, default)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise RuntimeError("invalid positive stage timing/count: " + name)
+        options += ["--" + name.replace("_", "-"), str(value)]
+    return options
+
+
 def main():
     """Drive setup, collection, probes and cleanup without an external controller."""
     os.umask(0o077)
@@ -98,6 +123,23 @@ def main():
         version = json.loads(subprocess.check_output(oc + ["get", "clusterversion", "version", "-o", "json"]))
         if version["spec"]["clusterID"] != plan["cluster_id"]:
             raise RuntimeError("Job is on the wrong cluster")
+        if plan.get("wait_for_job"):
+            expected = plan["wait_for_job"]
+            state.update(status="waiting_for_previous_job", predecessor=expected, updated=now())
+            save(state_file, state)
+            deadline = time.monotonic() + 7200
+            while True:
+                previous = json.loads(subprocess.check_output(oc + ["get", "job", expected["name"],
+                                                            "-n", expected["namespace"], "-o", "json"]))
+                if predecessor_complete(previous, expected):
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("preceding Job did not complete before the bounded server-side wait expired")
+                time.sleep(10)
+            standalone = json.loads(subprocess.check_output(oc + ["get", "pods", "-n", "openshift-ingress",
+                                               "-l", "router-resync-test", "-o", "json"]))
+            if standalone["items"]:
+                raise RuntimeError("a standalone test router remains; refusing overlapping comparisons")
         managed = json.loads(subprocess.check_output(oc + ["get", "pods", "-n", "openshift-ingress",
                                       "-l", "ingresscontroller.operator.openshift.io/deployment-ingresscontroller=default", "-o", "json"]))
         if any(p["spec"].get("nodeName") == plan["router_node"] for p in managed["items"]):
@@ -114,9 +156,7 @@ def main():
             command = [sys.executable, "-u", str(Path(__file__).with_name("router-resync-test.py")), "run",
                        "--context", "admin", "--cluster-observer", "--results-dir", str(root / stage["name"]),
                        "--mode", stage["mode"], "--count", str(stage["count"]), "--node", plan["router_node"],
-                       "--resync-seconds", str(stage["resync_seconds"]), "--cycles", "3", "--sample-seconds", "1",
-                       "--settle-seconds", "15", "--tail-seconds", "10", "--probe-interval", "1", "--probe-at-resync",
-                       "--probe-timeout", "30", "--startup-timeout", "1800", "--apply-workers", "12"]
+                       "--resync-seconds", str(stage["resync_seconds"]), "--probe-at-resync", *stage_options(stage)]
             for name in ("baseline", "candidate"):
                 command += [f"--{name}-image", plan["images"][name]["reference"],
                             f"--{name}-source", plan["images"][name]["source"]]
