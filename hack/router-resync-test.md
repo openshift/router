@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 57 offline tests. A 20-route plain comparison completed on OCP
+The harness has 60 offline tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -297,3 +297,10 @@ the live address, so the first resumed probe still performs real mutations.
 python3 -m unittest discover -s hack -p test_router_resync.py -v
 python3 -m py_compile hack/router-resync-test.py hack/test_router_resync.py
 ```
+
+Startup uses the explicit `--startup-timeout` budget. The test Deployment gets
+a longer progress deadline so Kubernetes does not abort a still-starting router
+after its default ten minutes. A guarded resume can recover its original pod
+identity from `pods-failure.json`, wait for that same pod to become Ready and
+start a new observation without replacing it. Historical startup cost remains
+unknown when collection stopped before readiness.

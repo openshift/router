@@ -180,7 +180,11 @@ def infrastructure(arm, config):
     }
     deployment = {"apiVersion": "apps/v1", "kind": "Deployment",
                   "metadata": metadata(name, ROUTER_NAMESPACE, config["run_id"]),
-                  "spec": {"replicas": 1, "selector": {"matchLabels": {"app": name}},
+                  "spec": {"replicas": 1,
+                           # Let the collector's explicit startup timeout win
+                           # over the Deployment's otherwise shorter default.
+                           "progressDeadlineSeconds": max(60, config["startup_timeout"] + 30),
+                           "selector": {"matchLabels": {"app": name}},
                            "template": {"metadata": {"labels": labels},
                                         "spec": {"serviceAccountName": "router", "terminationGracePeriodSeconds": 10,
                                                  "nodeSelector": {"kubernetes.io/arch": config["arch"]},
@@ -727,6 +731,17 @@ def measure(oc, arm, config, directory):
         status = router_pod["status"]["containerStatuses"][0]
         if status.get("restartCount", 0):
             raise RuntimeError("router restarted during startup; inspect artifacts")
+        if arm["name"] in config.get("resume_startup_pods", []):
+            def same_pod_ready():
+                current = pod(oc, arm)
+                if current["metadata"]["uid"] != expected_uid or any(
+                        c.get("restartCount", 0) for c in current.get("status", {}).get("containerStatuses", [])):
+                    raise RuntimeError("router pod was replaced or restarted while resuming startup")
+                return any(c.get("type") == "Ready" and c.get("status") == "True"
+                           for c in current.get("status", {}).get("conditions", []))
+            wait_until(same_pod_ready, config["startup_timeout"], "original router pod Ready", 2)
+            router_pod = pod(oc, arm)
+            write_json(directory / "pod-resume.json", router_pod)
         if not expected_uid:
             ready = next(c for c in router_pod["status"]["conditions"] if c["type"] == "Ready")
             write_json(directory / "startup.json", {"wall_seconds": time.time() - started,
@@ -1104,6 +1119,26 @@ def reuse_completed_quiet(previous, destination, config):
     return reused
 
 
+def original_pod_evidence(previous, config):
+    """Recover startup identity from a failure snapshot without redeploying."""
+    original = previous / "pod-start.json"
+    if original.exists():
+        return json.loads(original.read_text()), False
+    failure = previous / "pods-failure.json"
+    if not failure.exists():
+        return None, False
+    pods = [p for p in json.loads(failure.read_text()).get("items", [])
+            if not p["metadata"].get("deletionTimestamp")]
+    if not pods:
+        return None, False
+    if len(pods) != 1:
+        raise RuntimeError("cannot resume startup: failure snapshot has multiple router pods")
+    check_owned(pods[0], config)
+    if any(c.get("restartCount", 0) for c in pods[0].get("status", {}).get("containerStatuses", [])):
+        raise RuntimeError("cannot resume startup: router had restarted in failure snapshot")
+    return pods[0], True
+
+
 def resume(args):
     """Resume unfinished arms on the same cluster into fresh result storage."""
     source, root, oc = Path(args.from_results).resolve(), Path(args.results_dir).resolve(), OC(args.context)
@@ -1116,7 +1151,7 @@ def resume(args):
     config.update(results_dir=str(root), context=args.context, command="resume", resumed_from=str(source), resumed_at=utc(),
                   source_harness_sha256=config.get("harness_sha256"),
                   harness_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                  resume_existing_pods={}, reused_completed_arms=[], reused_quiet_windows={})
+                  resume_existing_pods={}, resume_startup_pods=[], reused_completed_arms=[], reused_quiet_windows={})
     for filename in ("tls.crt", "tls.key", "tls-rotation.crt", "tls-rotation.key"):
         if (source / filename).exists():
             shutil.copy2(source / filename, root / filename)
@@ -1131,9 +1166,15 @@ def resume(args):
         for path in list(previous.glob("workload-*.json")) + [previous / "router.json", previous / "startup.json", previous / "pod-start.json"]:
             if path.exists():
                 shutil.copy2(path, destination / path.name)
-        original_pod = previous / "pod-start.json"
-        if original_pod.exists():
-            config["resume_existing_pods"][arm["name"]] = json.loads(original_pod.read_text())["metadata"]["uid"]
+        original_pod, startup_failed = original_pod_evidence(previous, config)
+        if original_pod is not None:
+            config["resume_existing_pods"][arm["name"]] = original_pod["metadata"]["uid"]
+            if startup_failed:
+                config["resume_startup_pods"].append(arm["name"])
+                write_json(destination / "pod-start.json", original_pod)
+                write_json(destination / "startup-recovery.json", {"source": str(previous / "pods-failure.json"),
+                           "pod_uid": original_pod["metadata"]["uid"], "startup_metrics": None,
+                           "reason": "startup interrupted before readiness; retain same pod and begin fresh observation"})
             if getattr(args, "reuse_quiet_window", False):
                 config["reused_quiet_windows"][arm["name"]] = reuse_completed_quiet(previous, destination, config)
     write_json(root / "run.json", config)

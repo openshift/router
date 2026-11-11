@@ -87,6 +87,15 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(env["ROUTER_METRICS_HAPROXY_EXPORTED"], "4")
         self.assertEqual(policy["spec"]["podSelector"]["matchLabels"], {"app": arm["deployment"]})
 
+    def test_deployment_cannot_expire_before_configured_startup_budget(self):
+        arm = dict(namespace="test", deployment="test", image="example.test/router:base")
+        for seconds in (10, 600, 1800):
+            with self.subTest(seconds=seconds):
+                _, deployment = HARNESS.infrastructure(arm, configuration(startup_timeout=seconds))
+                deadline = deployment["spec"]["progressDeadlineSeconds"]
+                self.assertGreater(deadline, seconds)
+                self.assertGreaterEqual(deadline, 60)
+
     def test_render_is_offline_and_chunks_large_workloads(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "render"
@@ -700,6 +709,37 @@ class StreamTests(unittest.TestCase):
                     if outcome == "hang":
                         process.terminate.assert_called_once()
                 self.assertTrue(all(call.args[0][-1] == '12345:1936' for call in oc.spawn.call_args_list))
+
+    def test_startup_failure_recovers_owned_original_pod_without_readiness_claim(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            previous = Path(temporary)
+            pod = {"metadata": {"name": "test", "uid": "original", "labels": {HARNESS.LABEL: "rr-unit"}},
+                   "status": {"conditions": [{"type": "Ready", "status": "False"}],
+                              "containerStatuses": [{"restartCount": 0}]}}
+            HARNESS.write_json(previous / "pods-failure.json", {"items": [pod]})
+            recovered, startup = HARNESS.original_pod_evidence(previous, configuration())
+            self.assertTrue(startup)
+            self.assertEqual(recovered["metadata"]["uid"], "original")
+            self.assertEqual(recovered["status"]["conditions"][0]["status"], "False")
+            for changed in (dict(pod, metadata={"name": "test", "labels": {HARNESS.LABEL: "another-run"}}),
+                            dict(pod, status={"containerStatuses": [{"restartCount": 1}]})):
+                HARNESS.write_json(previous / "pods-failure.json", {"items": [changed]})
+                with self.assertRaises(RuntimeError):
+                    HARNESS.original_pod_evidence(previous, configuration())
+
+    def test_resume_waits_for_same_starting_pod_and_never_redeploys(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            config = configuration(resume_existing_pods={"baseline": "original"}, resume_startup_pods=["baseline"])
+            arm = dict(name="baseline", deployment="test")
+            first = {"metadata": {"name": "pod", "uid": "original"},
+                     "status": {"containerStatuses": [{"restartCount": 0}], "conditions": []}}
+            replacement = dict(first, metadata={"name": "pod", "uid": "changed"})
+            with mock.patch.object(HARNESS, "pod", side_effect=[first, replacement]):
+                oc = mock.Mock()
+                with self.assertRaisesRegex(RuntimeError, "replaced or restarted"):
+                    HARNESS.measure(oc, arm, config, directory)
+            oc.apply.assert_not_called()
 
     def test_resume_refuses_a_replaced_pod_before_redeployment(self):
         with tempfile.TemporaryDirectory() as temporary:
