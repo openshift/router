@@ -531,6 +531,19 @@ class ServerObservationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "inside its Kubernetes Job"):
                 HARNESS.register_observer(self.client(), "pod", {"status": {"podIP": "10.0.0.9"}})
 
+    def test_server_client_prohibits_fallback_to_exec_and_forwarding(self):
+        with mock.patch.dict(HARNESS.os.environ, {"RESYNC_REQUIRE_DIRECT": "1"}), \
+                mock.patch.object(HARNESS.subprocess, "run") as run, \
+                mock.patch.object(HARNESS.subprocess, "Popen") as spawn:
+            client = HARNESS.OC("admin")
+            for command in ("exec", "port-forward"):
+                with self.assertRaisesRegex(RuntimeError, "prohibit"):
+                    client.run(command, "pod")
+                with self.assertRaisesRegex(RuntimeError, "prohibit"):
+                    client.spawn([command, "pod"], None, None)
+            run.assert_not_called()
+            spawn.assert_not_called()
+
 
 class QuietReuseTests(unittest.TestCase):
     """Reuse only the completed phase of an interrupted observation."""

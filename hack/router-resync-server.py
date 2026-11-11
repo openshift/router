@@ -16,6 +16,8 @@ def save(path, value):
     temporary = path.with_suffix(".new")
     temporary.write_text(json.dumps(value, indent=2) + "\n")
     temporary.replace(path)
+    if path.name == "server-state.json":
+        print(json.dumps({key: value.get(key) for key in ("status", "stage", "updated", "finished", "error")}), flush=True)
 
 
 def now():
@@ -71,6 +73,7 @@ def main():
     save(account_config, kubeconfig())
     os.environ["KUBECONFIG"] = str(account_config)
     os.environ["RESYNC_CERT_GENERATOR"] = "/usr/local/bin/resync-agent"
+    os.environ["RESYNC_REQUIRE_DIRECT"] = "1"
     # Pod networking must never inherit an off-cluster HTTP proxy.
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         os.environ.pop(name, None)
@@ -101,7 +104,13 @@ def main():
                 command += [f"--{name}-image", plan["images"][name]["reference"],
                             f"--{name}-source", plan["images"][name]["source"]]
             with (root / (stage["name"] + ".log")).open("w") as output:
-                subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, check=True)
+                with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
+                    for line in child.stdout:
+                        output.write(line)
+                        output.flush()
+                        print(line, end="", flush=True)
+                    if child.wait():
+                        raise subprocess.CalledProcessError(child.returncode, command)
             summary = checks(root / stage["name"], plan["images"])
             state["completed_stages"].append({"name": stage["name"], "finished": now(), "summary": summary})
             save(state_file, state)

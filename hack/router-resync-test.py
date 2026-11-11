@@ -65,6 +65,8 @@ class OC:
         self.stream_prefix = ["oc", "--context", context, "--request-timeout=0"]
 
     def run(self, *args, data=None, timeout=90):
+        if os.environ.get("RESYNC_REQUIRE_DIRECT") and args[0] in ("exec", "port-forward"):
+            raise RuntimeError("server-run tests prohibit exec and port-forward observations")
         result = subprocess.run(self.prefix + list(args), input=data, text=True,
                                 capture_output=True, timeout=timeout, check=False)
         if result.returncode:
@@ -80,6 +82,8 @@ class OC:
                  timeout=300)
 
     def spawn(self, args, output, errors):
+        if os.environ.get("RESYNC_REQUIRE_DIRECT") and args[0] in ("exec", "port-forward"):
+            raise RuntimeError("server-run tests prohibit exec and port-forward observations")
         return subprocess.Popen(self.stream_prefix + args, stdout=output, stderr=errors, text=True)
 
     def server(self):
@@ -465,6 +469,10 @@ class ProbeTransportUnavailable(RuntimeError):
     """Mark a probe as unobservable after bounded transient transport retries."""
 
 
+class ObserverTransportError(RuntimeError):
+    """Identify direct observation transport loss without guessing its cause."""
+
+
 def observer_target(oc, pod_name):
     """Return an explicitly registered direct endpoint, including with mocked clients."""
     endpoints = getattr(oc, "observer_endpoints", None)
@@ -483,7 +491,7 @@ def observer_get(oc, pod_name, path, **query):
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"observer HTTP {error.code}") from error
     except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
-        raise RuntimeError(f"observer connection reset by peer or unavailable: {error}") from error
+        raise ObserverTransportError(f"direct observer unavailable: {error}") from error
 
 
 def register_observer(oc, pod_name, router_pod):
@@ -506,7 +514,7 @@ def probe_request(function, operation, events):
         try:
             return function()
         except (RuntimeError, subprocess.TimeoutExpired) as error:
-            if not isinstance(error, subprocess.TimeoutExpired) and not any(reason in str(error).lower() for reason in transient):
+            if not isinstance(error, (subprocess.TimeoutExpired, ObserverTransportError)) and not any(reason in str(error).lower() for reason in transient):
                 raise
             events.append({"time": utc(), "operation": operation, "attempt": attempt + 1,
                            "will_retry": attempt < 2, "error": str(error)})
