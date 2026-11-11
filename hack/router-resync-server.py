@@ -55,6 +55,22 @@ def checks(root, expected):
     return summary
 
 
+def resume_command(source, destination, stage, images):
+    """Resume only a failed server coordinator's matching unfinished comparison."""
+    source = Path(source)
+    previous = json.loads((source.parent / "server-state.json").read_text())
+    config = json.loads((source / "run.json").read_text())
+    if previous.get("status") != "failed":
+        raise RuntimeError("refusing resume while the previous server coordinator is not failed")
+    if not config.get("cluster_observer") or any(config.get(key) != stage[key] for key in ("mode", "count", "resync_seconds")):
+        raise RuntimeError("resume source does not match the server comparison plan")
+    if any(arm["image"] != images[arm["name"]]["reference"] for arm in config["arms"]):
+        raise RuntimeError("resume source images differ from the server comparison plan")
+    return [sys.executable, "-u", str(Path(__file__).with_name("router-resync-test.py")),
+            "resume", "--context", "admin", "--reuse-quiet-window", "--from-results", str(source),
+            "--results-dir", str(destination)]
+
+
 def main():
     """Drive setup, collection, probes and cleanup without an external controller."""
     os.umask(0o077)
@@ -91,7 +107,8 @@ def main():
              "runner_node": state["runner_node"], "router_node": plan["router_node"],
              "api_server": "https://kubernetes.default.svc", "uses_local_client": False,
              "harness_sha256": hashlib.sha256(Path(__file__).with_name("router-resync-test.py").read_bytes()).hexdigest()})
-        for stage in plan["stages"]:
+        resume_from = os.environ.get("RESYNC_RESUME_FROM")
+        for index, stage in enumerate(plan["stages"]):
             state.update(status="running", stage=stage["name"], updated=now())
             save(state_file, state)
             command = [sys.executable, "-u", str(Path(__file__).with_name("router-resync-test.py")), "run",
@@ -103,6 +120,10 @@ def main():
             for name in ("baseline", "candidate"):
                 command += [f"--{name}-image", plan["images"][name]["reference"],
                             f"--{name}-source", plan["images"][name]["source"]]
+            if resume_from and index == 0:
+                # The harness verifies server, ownership, pod identity and the
+                # completed unchanged-rule window before reusing evidence.
+                command = resume_command(resume_from, root / stage["name"], stage, plan["images"])
             with (root / (stage["name"] + ".log")).open("w") as output:
                 with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as child:
                     for line in child.stdout:

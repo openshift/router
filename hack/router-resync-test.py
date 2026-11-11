@@ -935,8 +935,12 @@ def measure(oc, arm, config, directory):
                 append_json(directory / "probes.jsonl", pending_probe.result())
                 pending_probe = None
                 last_probe = now
-            covered = len(events) >= config["cycles"] and now >= events[-1]["epoch"] + config["tail_seconds"]
-            if phase == "probes" and pending_probe is None and not covered and now - last_probe >= config["probe_interval"]:
+            all_groups_observed = len(events) >= config["cycles"]
+            # Anchor the tail to the required final group. A fast probe may
+            # finish before that tail ends; scheduling another future probe
+            # would otherwise keep moving completion to the next resync.
+            covered = all_groups_observed and now >= events[config["cycles"] - 1]["epoch"] + config["tail_seconds"]
+            if phase == "probes" and pending_probe is None and not all_groups_observed and now - last_probe >= config["probe_interval"]:
                 if config.get("probe_at_resync"):
                     target = next_refresh_target(events, config["resync_seconds"], scheduled_targets, now)
                     if target is not None:

@@ -828,9 +828,10 @@ class StreamTests(unittest.TestCase):
 class MeasurementTests(unittest.TestCase):
     """Exercise the observation loop without a cluster or real waiting."""
 
-    def measurement(self, directory, emit_markers, probe_delay=0, probe_failure=False, reused_quiet=False, metric_timeouts=0):
-        config = configuration(count=1, settle_seconds=1, sample_seconds=1, tail_seconds=1,
-                               resync_seconds=4, probe_interval=1)
+    def measurement(self, directory, emit_markers, probe_delay=0, probe_failure=False, reused_quiet=False, metric_timeouts=0,
+                    scheduled=False, tail_seconds=1, continuous_markers=False):
+        config = configuration(count=1, settle_seconds=1, sample_seconds=1, tail_seconds=tail_seconds,
+                               resync_seconds=4, probe_interval=1, probe_at_resync=scheduled)
         arm = dict(name="baseline", namespace="test", deployment="test", image="base")
         HARNESS.write_json(directory / "router.json", {"items": []})
         router_pod = {"metadata": {"uid": "pod-uid", "name": "test-pod"},
@@ -863,7 +864,9 @@ class MeasurementTests(unittest.TestCase):
                 lines = ['1970-01-01T00:16:40Z "Starting reflector" type="*v1.Route" reflector="route.go:1"']
                 if reused_quiet:
                     lines.append('1970-01-01T00:16:00Z "Forcing resync" reflector="route.go:1"')
-                for stamp, iso in ((1004, "1970-01-01T00:16:44Z"), (1008, "1970-01-01T00:16:48Z")):
+                stamps = range(1004, 1045, 4) if continuous_markers else (1004, 1008)
+                for stamp in stamps:
+                    iso = HARNESS.datetime.datetime.fromtimestamp(stamp, HARNESS.datetime.timezone.utc).isoformat()
                     if clock[0] >= stamp:
                         lines.append(f'{iso} "Forcing resync" reflector="route.go:1"')
                 path.write_text("\n".join(lines))
@@ -896,8 +899,9 @@ class MeasurementTests(unittest.TestCase):
         def submit(function, *args):
             submitted = clock[0]
             future = mock.Mock()
-            future.done.side_effect = lambda: clock[0] >= submitted + probe_delay
-            future.result.side_effect = lambda: function(*args)
+            finished = max(submitted, args[5]) + probe_delay if scheduled else submitted + probe_delay
+            future.done.side_effect = lambda: clock[0] >= finished
+            future.result.side_effect = lambda: probe(*args[:5]) if scheduled else function(*args)
             return future
         executor.submit.side_effect = submit
         with mock.patch.object(HARNESS.time, "time", side_effect=lambda: clock[0]), \
@@ -931,6 +935,21 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(phases, {"quiet", "probes"})
             self.assertGreater(probe.call_count, 0)
             self.assertTrue((directory / "routes-quiet-end.json").exists())
+
+    def test_fast_scheduled_probe_does_not_schedule_another_during_final_tail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            probe = self.measurement(directory, True, scheduled=True, tail_seconds=2, continuous_markers=True)
+            self.assertEqual(len(json.loads((directory / "coverage.json").read_text())["route_resyncs"]), 2)
+            self.assertEqual(HARNESS.json_lines(directory / "samples.jsonl")[-1]["epoch"], 1010)
+            probe.assert_called_once()
+
+    def test_pending_probe_does_not_move_tail_to_later_unneeded_groups(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            probe = self.measurement(directory, True, scheduled=True, tail_seconds=2, probe_delay=9, continuous_markers=True)
+            self.assertEqual(HARNESS.json_lines(directory / "samples.jsonl")[-1]["epoch"], 1017)
+            probe.assert_called_once()
 
     def test_elapsed_time_without_markers_cannot_complete_coverage(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 69 offline Python tests plus Go observer tests. A 20-route plain comparison completed on OCP
+The harness has 72 offline Python tests plus Go observer tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -337,6 +337,15 @@ and control namespace only after verifying the server identity, resource
 ownership and saved evidence. A failed Job is not retried automatically and
 does not erase its evidence. Resume only unfinished work with the existing
 server/pod-identity/ownership guards.
+
+To recover a failed server coordinator, submit a fresh, non-retrying Job with
+`RESYNC_RESULTS` set to a new directory on the same PVC and a plan containing
+only unfinished comparisons. `RESYNC_RESUME_FROM` selects the first interrupted
+comparison. The coordinator requires a failed previous server state and matching
+workload/images, then invokes the harness's guarded resume with completed-window
+reuse. It does not restart the router or repeat completed smoke comparisons.
+After all required refresh groups are observed, no new probe is scheduled during
+the final observation tail. A pending probe cannot move that tail to later groups.
 
 Startup uses the explicit `--startup-timeout` budget. The test Deployment gets
 a longer progress deadline so Kubernetes does not abort a still-starting router

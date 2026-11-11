@@ -1,7 +1,9 @@
 """Verify server identity, durable storage and autonomous execution boundaries."""
 
 import importlib.util
+import json
 from pathlib import Path
+import tempfile
 import unittest
 
 
@@ -45,6 +47,27 @@ class ServerJobTests(unittest.TestCase):
     def test_controller_cannot_compete_on_router_worker(self):
         with self.assertRaisesRegex(ValueError, "different worker"):
             JOB.resources("rr-control", "image", "worker-1", {"router_node": "worker-1"})
+
+    def test_resume_requires_failed_matching_server_comparison(self):
+        stage = {"mode": "plain", "count": 10000, "resync_seconds": 60}
+        images = {"baseline": {"reference": "original"}, "candidate": {"reference": "pr881"}}
+        config = {**stage, "cluster_observer": True, "arms": [{"name": name, "image": image["reference"]}
+                                                             for name, image in images.items()]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "plain-10000"
+            source.mkdir()
+            (source / "run.json").write_text(json.dumps(config))
+            (root / "server-state.json").write_text(json.dumps({"status": "running"}))
+            with self.assertRaisesRegex(RuntimeError, "not failed"):
+                SERVER.resume_command(source, root / "new", stage, images)
+            (root / "server-state.json").write_text(json.dumps({"status": "failed"}))
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                SERVER.resume_command(source, root / "new", {**stage, "count": 2000}, images)
+            command = SERVER.resume_command(source, root / "new", stage, images)
+            self.assertIn("resume", command)
+            self.assertIn("--reuse-quiet-window", command)
+            self.assertNotIn("run", command)
 
 
 if __name__ == "__main__":
