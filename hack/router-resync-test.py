@@ -21,6 +21,7 @@ import sys
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 
 
 LABEL = "router-resync-test"
@@ -59,6 +60,7 @@ class OC:
     """Run oc with an explicit context and bounded requests."""
 
     def __init__(self, context):
+        self.observer_endpoints = {}
         self.prefix = ["oc", "--context", context, "--request-timeout=30s"]
         self.stream_prefix = ["oc", "--context", context, "--request-timeout=0"]
 
@@ -178,6 +180,9 @@ def infrastructure(arm, config):
         "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": False,
                             "capabilities": {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]}},
     }
+    if config.get("cluster_observer"):
+        container["command"] = ["/usr/local/bin/resync-agent", "run", "/usr/bin/openshift-router"]
+        container["env"].append({"name": "RESYNC_TEST_NAMESPACE", "value": namespace})
     deployment = {"apiVersion": "apps/v1", "kind": "Deployment",
                   "metadata": metadata(name, ROUTER_NAMESPACE, config["run_id"]),
                   "spec": {"replicas": 1,
@@ -201,6 +206,10 @@ def infrastructure(arm, config):
 
 def create_certificate(root, namespaces, stem):
     """Generate a certificate valid for both arms without exposing its key."""
+    if os.environ.get("RESYNC_CERT_GENERATOR"):
+        subprocess.run([os.environ["RESYNC_CERT_GENERATOR"], "certificate", "--out-stem", str(root / stem),
+                        "--namespaces", ",".join(namespaces)], check=True)
+        return (root / f"{stem}.crt").read_text(), (root / f"{stem}.key").read_text()
     subject_names = ",".join(f"DNS:*.{namespace}.example.test" for namespace in namespaces)
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-nodes",
                     "-days", "7", "-subj", "/CN=resync.example.test", "-addext",
@@ -432,6 +441,9 @@ def snapshot_routes(oc, arm, destination):
 def snapshot_cgroup(oc, pod_name, destination):
     """Record container CPU usage/throttling when cgroup v2 exposes it."""
     try:
+        if observer_target(oc, pod_name):
+            write_json(destination, {"time": utc(), **observer_get(oc, pod_name, "/cgroup")})
+            return
         body = oc.run("exec", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--",
                       "cat", "/sys/fs/cgroup/cpu.stat")
         values = {name: int(value) for name, value in (line.split() for line in body.splitlines())}
@@ -451,6 +463,38 @@ def check_external_field(oc, arm, config):
 
 class ProbeTransportUnavailable(RuntimeError):
     """Mark a probe as unobservable after bounded transient transport retries."""
+
+
+def observer_target(oc, pod_name):
+    """Return an explicitly registered direct endpoint, including with mocked clients."""
+    endpoints = getattr(oc, "observer_endpoints", None)
+    return endpoints.get(pod_name) if isinstance(endpoints, dict) else None
+
+
+def observer_get(oc, pod_name, path, **query):
+    """Read boolean file observations directly over the cluster pod network."""
+    target = observer_target(oc, pod_name)
+    url = target["observer_url"] + path
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"observer HTTP {error.code}") from error
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        raise RuntimeError(f"observer connection reset by peer or unavailable: {error}") from error
+
+
+def register_observer(oc, pod_name, router_pod):
+    """Require in-cluster execution before enabling direct pod observations."""
+    if not os.environ.get("KUBERNETES_SERVICE_HOST") or not Path(
+            "/var/run/secrets/kubernetes.io/serviceaccount/token").is_file():
+        raise RuntimeError("--cluster-observer must execute inside its Kubernetes Job")
+    address = router_pod["status"].get("podIP")
+    if not address:
+        raise RuntimeError("router pod has no IP")
+    oc.observer_endpoints[pod_name] = {"pod_ip": address, "observer_url": f"http://{address}:8181"}
 
 
 def probe_request(function, operation, events):
@@ -495,6 +539,10 @@ def probe(oc, arm, pod_name, sequence, timeout):
             return None
 
     def configured(value, filename):
+        if observer_target(oc, pod_name):
+            kind = "host" if filename.endswith("os_http_be.map") else "endpoint"
+            return probe_request(lambda: observer_get(oc, pod_name, "/check", kind=kind, value=value)["present"],
+                                 "router file observation", result["transport_errors"])
         # Arguments are passed directly to grep; hosts/IPs are never shell code.
         try:
             run("exec", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--",
@@ -551,6 +599,21 @@ def probe(oc, arm, pod_name, sequence, timeout):
 
 def served_certificate(oc, arm, pod_name, cert, timeout, directory):
     """Check the public certificate actually served for the external route's SNI."""
+    target = observer_target(oc, pod_name)
+    if target:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        expected = ssl.PEM_cert_to_DER_cert(cert)
+        def direct_matches():
+            try:
+                with socket.create_connection((target["pod_ip"], 8443), timeout=2) as connection:
+                    with context.wrap_socket(connection, server_hostname=f"r-000000.{arm['namespace']}.example.test") as tls:
+                        return tls.getpeercert(binary_form=True) == expected
+            except (OSError, ssl.SSLError):
+                return False
+        wait_until(direct_matches, timeout, "rotated certificate served directly by HAProxy", 0.25)
+        return
     stamp = time.time_ns()
     path = directory / f"tls-forward-{stamp}.log"
     process = None
@@ -598,6 +661,9 @@ def certificate_probe(oc, arm, pod_name, cert, key, timeout, directory):
     def request(*args):
         return probe_request(lambda: oc.run(*args), " ".join(args[:2]), result["transport_errors"])
     def configured():
+        if observer_target(oc, pod_name):
+            return probe_request(lambda: observer_get(oc, pod_name, "/check", kind="certificate", value=token)["present"],
+                                 "public certificate observation", result["transport_errors"])
         try:
             request("exec", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--",
                     "grep", "-F", "-q", "--", token, filename)
@@ -748,6 +814,11 @@ def measure(oc, arm, config, directory):
                        "container_to_ready_seconds": epoch(ready["lastTransitionTime"]) - epoch(status["state"]["running"]["startedAt"]),
                        "image_id": status.get("imageID"), "node": router_pod["spec"]["nodeName"]})
         pod_name = router_pod["metadata"]["name"]
+        if config.get("cluster_observer"):
+            register_observer(oc, pod_name, router_pod)
+            write_json(directory / "execution.json", {"location": "Kubernetes Job", "hostname": socket.gethostname(),
+                       "direct_endpoints": observer_target(oc, pod_name), "observer": observer_get(oc, pod_name, "/status"),
+                       "api_server": oc.server(), "uses_exec": False, "uses_port_forward": False})
         for filename, command in (("router.log", ["logs", "-n", ROUTER_NAMESPACE, pod_name, "-c", "router", "--timestamps=true", "--follow"]),
                                   ("route-watch.json", ["get", "routes", "-n", arm["namespace"], "-l", "workload=bulk", "--watch-only", "--output-watch-events", "-o", "json"])):
             output, errors = (directory / filename).open("w"), (directory / (filename + ".stderr")).open("w")
@@ -762,15 +833,20 @@ def measure(oc, arm, config, directory):
 
         wait_until(all_admitted, config["startup_timeout"], "all test routes admitted", 5)
         time.sleep(config["settle_seconds"])
-        forward_log = directory / "port-forward.log"
-        output, errors = forward_log.open("w"), (directory / "port-forward.stderr").open("w")
-        streams.extend([output, errors])
-        commands.append(["port-forward", "--address=127.0.0.1", "-n", ROUTER_NAMESPACE,
-                         "pod/" + pod_name, ":1936"])
-        processes.append(oc.spawn(commands[-1], output, errors))
-        wait_until(lambda: "Forwarding from 127.0.0.1:" in forward_log.read_text(), 30, "metrics port forward")
-        port = re.search(r"Forwarding from 127\.0\.0\.1:(\d+)", forward_log.read_text())[1]
-        request = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers={
+        port = None
+        if config.get("cluster_observer"):
+            metrics_url = f"http://{router_pod['status']['podIP']}:1936/metrics"
+        else:
+            forward_log = directory / "port-forward.log"
+            output, errors = forward_log.open("w"), (directory / "port-forward.stderr").open("w")
+            streams.extend([output, errors])
+            commands.append(["port-forward", "--address=127.0.0.1", "-n", ROUTER_NAMESPACE,
+                             "pod/" + pod_name, ":1936"])
+            processes.append(oc.spawn(commands[-1], output, errors))
+            wait_until(lambda: "Forwarding from 127.0.0.1:" in forward_log.read_text(), 30, "metrics port forward")
+            port = re.search(r"Forwarding from 127\.0\.0\.1:(\d+)", forward_log.read_text())[1]
+            metrics_url = f"http://127.0.0.1:{port}/metrics"
+        request = urllib.request.Request(metrics_url, headers={
             "Authorization": "Basic " + base64.b64encode(b"resync:resync-test").decode()})
         snapshot_routes(oc, arm, directory / ("routes-resume.json" if reused_quiet else "routes-before.json"))
         snapshot_cgroup(oc, pod_name, directory / ("cgroup-resume.json" if reused_quiet else "cgroup-before.json"))
@@ -810,6 +886,9 @@ def measure(oc, arm, config, directory):
                 metric_failures += 1
                 append_json(directory / "metric-gaps.jsonl", {"time": utc(), "error": str(error),
                             "consecutive_failures": metric_failures})
+                if config.get("cluster_observer"):
+                    time.sleep(1)
+                    continue
                 timed_out = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
                 # A stalled HTTP request does not prove that the forwarding
                 # process is dead. Avoid cycling healthy forwards every five
@@ -1227,6 +1306,7 @@ def main(argv=None):
         sub.add_argument("--startup-timeout", type=positive, default=1200)
         sub.add_argument("--arch", default="amd64", choices=("amd64", "arm64"))
         sub.add_argument("--node", help="pin both routers to this kubernetes.io/hostname")
+        sub.add_argument("--cluster-observer", action="store_true", help="run only inside a Job, using direct pod observations")
         sub.add_argument("--cpu-request", default="500m")
         sub.add_argument("--cpu-limit", default="2")
         sub.add_argument("--memory-request", default="512Mi")
@@ -1261,7 +1341,7 @@ def main(argv=None):
                 parser.error("image references must be nonempty and contain no whitespace or shell syntax")
         if args.command == "run" and not shutil.which("oc"):
             parser.error("oc must be installed")
-        if args.mode != "plain" and not shutil.which("openssl"):
+        if args.mode != "plain" and not os.environ.get("RESYNC_CERT_GENERATOR") and not shutil.which("openssl"):
             parser.error("openssl must be installed for certificate workloads")
     try:
         args.function(args)

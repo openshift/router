@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 60 offline tests. A 20-route plain comparison completed on OCP
+The harness has 68 offline Python tests plus Go observer tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -297,6 +297,46 @@ the live address, so the first resumed probe still performs real mutations.
 python3 -m unittest discover -s hack -p test_router_resync.py -v
 python3 -m py_compile hack/router-resync-test.py hack/test_router_resync.py
 ```
+
+## Autonomous in-cluster execution
+
+`router-resync-server.py` runs the complete suite inside a Kubernetes Job.
+`router-resync-job.py` renders its Namespace, ServiceAccount, temporary
+administrative binding, results PVC, plan ConfigMap and non-retrying Job. The
+coordinator runs on a different worker from the measured router. It generates
+all manifests and synthetic certificates, applies resources, schedules API
+changes, samples metrics and collects evidence without an external driver.
+The local machine only submits the Job, reads its status and retrieves evidence.
+
+Build Linux controller images with Python, the official `oc` client, these
+scripts and the static `hack/resync-agent` utility. Derive each measured router
+image by copying that same utility into the existing immutable image; do not
+rebuild the router. Record both base/derived digests and verify the original
+router executable's SHA256 is unchanged. The utility supervises that executable
+in the same container and exposes boolean checks of three fixed generated files
+on port 8181. It returns no file contents or private-key material. Its CPU use
+is recorded separately; container CPU accounting includes its overhead.
+
+The Job uses the internal Kubernetes API with its rotating ServiceAccount token.
+`--cluster-observer` requires an in-cluster environment. It samples the original
+router's metrics directly on its Pod IP, checks files through the utility, and
+performs TLS handshakes directly to the router's Pod IP with the Route SNI.
+There are no measurement-time `oc exec` calls or port forwards. Log/watch
+streams also originate inside the Job. Results include `execution.json` with
+the endpoints, API server, Job hostname and original router executable hash.
+
+The plan lists each workload, count and interval explicitly. Accelerated
+one-minute refreshes are diagnostic: they also shorten status-contention expiry
+and do not replace evidence at the default thirty-minute interval. A refresh
+log marker proves event enqueueing, not completion of pending handlers. Keep
+startup/catch-up work separate from claims about steady processing cost.
+
+The PVC survives Job exit; download it into persistent private storage before
+the development cluster expires. Remove the temporary administrative binding
+and control namespace only after verifying the server identity, resource
+ownership and saved evidence. A failed Job is not retried automatically and
+does not erase its evidence. Resume only unfinished work with the existing
+server/pod-identity/ownership guards.
 
 Startup uses the explicit `--startup-timeout` budget. The test Deployment gets
 a longer progress deadline so Kubernetes does not abort a still-starting router

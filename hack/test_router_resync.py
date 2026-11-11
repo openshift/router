@@ -33,6 +33,15 @@ def configuration(**overrides):
 class ManifestTests(unittest.TestCase):
     """Exercise generated API objects rather than relying on a cluster."""
 
+    def test_server_observer_preserves_router_arguments_and_resources(self):
+        arm = dict(namespace="test", deployment="test", image="example.test/router:base")
+        original = HARNESS.infrastructure(arm, configuration())[1]["spec"]["template"]["spec"]["containers"][0]
+        server = HARNESS.infrastructure(arm, configuration(cluster_observer=True))[1]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(server["command"], ["/usr/local/bin/resync-agent", "run", "/usr/bin/openshift-router"])
+        self.assertEqual(server["args"], original["args"])
+        self.assertEqual(server["resources"], original["resources"])
+        self.assertIn({"name": "RESYNC_TEST_NAMESPACE", "value": "test"}, server["env"])
+
     def test_generated_certificate_matches_both_workload_namespaces(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -469,6 +478,58 @@ go_invalid NaN
             self.assertEqual(report["failed_probe_count"], 1)
             self.assertIsNone(report["max_probe_seconds"]["status_seconds"])
             self.assertEqual(report["max_probe_seconds"]["route_config_seconds"], 2)
+
+
+class ServerObservationTests(unittest.TestCase):
+    """Require direct in-cluster observations without exec or port forwarding."""
+
+    def client(self):
+        oc = mock.Mock()
+        oc.observer_endpoints = {"pod": {"pod_ip": "10.0.0.9", "observer_url": "http://10.0.0.9:8181"}}
+        return oc
+
+    def test_direct_route_checks_issue_no_exec(self):
+        oc = self.client()
+        oc.get.return_value = {"status": {"ingress": [{"routerName": "resync-test",
+            "host": "probe-1.test.example.test", "conditions": [{"type": "Admitted", "status": "True"}]}]}}
+        with mock.patch.object(HARNESS, "observer_get", return_value={"present": True}) as observe, \
+                mock.patch.object(HARNESS, "wait_until", side_effect=lambda p, *a: self.assertTrue(p())):
+            result = HARNESS.probe(oc, {"namespace": "test"}, "pod", 1, 30)
+        self.assertFalse(result["failed_stages"])
+        self.assertEqual([c.kwargs["kind"] for c in observe.call_args_list], ["host", "endpoint"])
+        self.assertTrue(all(c.args[0] == "patch" for c in oc.run.call_args_list))
+        oc.spawn.assert_not_called()
+
+    def test_direct_certificate_checks_issue_no_exec_or_forward(self):
+        oc = self.client()
+        context = mock.MagicMock()
+        context.wrap_socket.return_value.__enter__.return_value.getpeercert.return_value = b"cert"
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(HARNESS, "observer_get", return_value={"present": True}), \
+                mock.patch.object(HARNESS.ssl, "SSLContext", return_value=context), \
+                mock.patch.object(HARNESS.ssl, "PEM_cert_to_DER_cert", return_value=b"cert"), \
+                mock.patch.object(HARNESS.socket, "create_connection", return_value=mock.MagicMock()) as connection:
+            result = HARNESS.certificate_probe(oc, {"namespace": "test"}, "pod", "header\nsignature\nfooter", "key", 1, Path(temporary))
+        self.assertFalse(result["failed_stages"])
+        connection.assert_called_once_with(("10.0.0.9", 8443), timeout=2)
+        self.assertEqual(context.wrap_socket.call_args.kwargs["server_hostname"], "r-000000.test.example.test")
+        self.assertEqual(oc.run.call_count, 1)
+        oc.spawn.assert_not_called()
+
+    def test_direct_cgroup_preserves_unavailable_accounting(self):
+        oc = self.client()
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(HARNESS, "observer_get", return_value={"cpu_stat": None, "observer_cpu_seconds": 0.2}):
+            path = Path(temporary) / "cgroup.json"
+            HARNESS.snapshot_cgroup(oc, "pod", path)
+            self.assertIsNone(json.loads(path.read_text())["cpu_stat"])
+            self.assertEqual(json.loads(path.read_text())["observer_cpu_seconds"], 0.2)
+        oc.run.assert_not_called()
+
+    def test_local_process_cannot_claim_server_execution(self):
+        with mock.patch.dict(HARNESS.os.environ, {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "inside its Kubernetes Job"):
+                HARNESS.register_observer(self.client(), "pod", {"status": {"podIP": "10.0.0.9"}})
 
 
 class QuietReuseTests(unittest.TestCase):
