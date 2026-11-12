@@ -3,7 +3,7 @@
 `router-resync-test.py` prepares and runs a comparison on a stock OCP **4.22.17**
 cluster using kubeadmin/cluster-admin access. It uses Python 3.8 or newer and
 `oc`; inline and external certificate workloads also require `openssl`.
-The harness has 74 offline Python tests plus Go observer tests. A 20-route plain comparison completed on OCP
+The harness has 76 offline Python tests plus Go observer tests. A 20-route plain comparison completed on OCP
 4.22.17 with 15-second diagnostic resyncs: both images completed two observed
 cycles, kept the quiet window free of reloads and bulk Route version changes,
 and passed hostname and endpoint-configuration probes. Scale measurements at the
@@ -355,6 +355,13 @@ pods are gone. A failed predecessor blocks the new comparison. Stage-specific
 allow a fresh default-interval comparison to follow accelerated diagnostics.
 The interval is never changed on a running router, and shortened cycles are
 never relabeled as default-interval evidence.
+
+For repeated metrics on unchanged workloads, set the stage's `probe_interval`
+to zero and `probe_at_resync` to false. Every observed cycle then remains free
+of deliberate edits; summaries include the entire completed observation rather
+than only its first cycle. Keep certificate rotation and route/backend mutation
+checks in a separate functional stage so their work does not inflate the
+unchanged-rule measurements.
 
 Startup uses the explicit `--startup-timeout` budget. The test Deployment gets
 a longer progress deadline so Kubernetes does not abort a still-starting router

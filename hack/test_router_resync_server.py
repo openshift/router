@@ -73,6 +73,15 @@ class ServerJobTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "invalid positive"):
             SERVER.stage_options({"cycles": 0})
 
+    def test_unchanged_workload_profile_disables_all_mutation_probes(self):
+        stage = {"probe_interval": 0, "probe_at_resync": False}
+        self.assertEqual(SERVER.probe_flags(stage), [])
+        options = SERVER.stage_options(stage)
+        self.assertEqual(dict(zip(options[::2], options[1::2]))["--probe-interval"], "0")
+        self.assertEqual(SERVER.probe_flags({}), ["--probe-at-resync"])
+        with self.assertRaisesRegex(RuntimeError, "must be boolean"):
+            SERVER.probe_flags({"probe_at_resync": "false"})
+
     def test_resume_requires_failed_matching_server_comparison(self):
         stage = {"mode": "plain", "count": 10000, "resync_seconds": 60}
         images = {"baseline": {"reference": "original"}, "candidate": {"reference": "pr881"}}

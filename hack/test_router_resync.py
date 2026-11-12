@@ -466,6 +466,20 @@ go_invalid NaN
             self.assertFalse(incomplete['arms']['baseline']['coverage']['completed'])
             self.assertEqual(incomplete['arms']['baseline']['quiet_reload_delta'], 0)
 
+    def test_no_probe_profile_summarizes_all_completed_unchanged_cycles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = configuration(probe_interval=0, arms=[{"name": "baseline", "image": "base"}])
+            HARNESS.write_json(root / "run.json", config)
+            d = root / "baseline"
+            d.mkdir()
+            for stamp, cpu, allocated in ((0, 0, 0), (5, 1, 10), (10, 3, 40)):
+                HARNESS.append_json(d / "samples.jsonl", {"epoch": stamp, "phase": "quiet", "metrics": {
+                    "process_cpu_seconds_total": cpu, "go_memstats_alloc_bytes_total": allocated}})
+            HARNESS.write_json(d / "coverage.json", {"completed": True, "quiet_end_epoch": 5, "route_resyncs": []})
+            result = HARNESS.summarize(root)["arms"]["baseline"]
+            self.assertEqual(result["quiet_allocation_bytes"], 40)
+
     def test_summary_keeps_probe_timeouts_separate_from_observed_latency(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

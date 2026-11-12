@@ -1018,18 +1018,21 @@ def summarize(root):
         samples, probes = json_lines(directory / "samples.jsonl"), json_lines(directory / "probes.jsonl")
         coverage = json.loads((directory / "coverage.json").read_text()) if (directory / "coverage.json").exists() else {"completed": False}
         quiet_end = coverage.get("quiet_end_epoch")
-        quiet = [s for s in samples if s["epoch"] <= quiet_end] if quiet_end is not None else [s for s in samples if s["phase"] == "quiet"]
+        quiet = samples if not config.get("probe_interval") else (
+            [s for s in samples if s["epoch"] <= quiet_end] if quiet_end is not None else [s for s in samples if s["phase"] == "quiet"])
         cores = [(b["metrics"]["process_cpu_seconds_total"] - a["metrics"]["process_cpu_seconds_total"]) / (b["epoch"] - a["epoch"])
                  for a, b in zip(samples, samples[1:]) if b["epoch"] > a["epoch"]
                  and b["metrics"].get("process_cpu_seconds_total", -1) >= a["metrics"].get("process_cpu_seconds_total", 0)]
-        before, after = directory / "routes-before.json", directory / "routes-quiet-end.json"
+        before, after = directory / "routes-before.json", directory / (
+            "routes-quiet-end.json" if config.get("probe_interval") else "routes-after.json")
         changes = None
         if before.exists() and after.exists():
             versions = {r["metadata"]["name"]: r["metadata"]["resourceVersion"] for r in json.loads(before.read_text())["items"]}
             changes = sum(versions.get(r["metadata"]["name"]) != r["metadata"]["resourceVersion"]
                           for r in json.loads(after.read_text())["items"])
         cgroup_delta = None
-        cgroup_before, cgroup_after = directory / "cgroup-before.json", directory / "cgroup-quiet-end.json"
+        cgroup_before, cgroup_after = directory / "cgroup-before.json", directory / (
+            "cgroup-quiet-end.json" if config.get("probe_interval") else "cgroup-after.json")
         if cgroup_before.exists() and cgroup_after.exists():
             a = json.loads(cgroup_before.read_text())["cpu_stat"]
             b = json.loads(cgroup_after.read_text())["cpu_stat"]

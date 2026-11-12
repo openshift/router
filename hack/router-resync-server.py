@@ -90,10 +90,18 @@ def stage_options(stage):
     options = []
     for name, default in defaults.items():
         value = stage.get(name, default)
-        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0 or (value == 0 and name != "probe_interval"):
             raise RuntimeError("invalid positive stage timing/count: " + name)
         options += ["--" + name.replace("_", "-"), str(value)]
     return options
+
+
+def probe_flags(stage):
+    """Allow unchanged-workload metric profiles to disable scheduled mutations."""
+    enabled = stage.get("probe_at_resync", True)
+    if not isinstance(enabled, bool):
+        raise RuntimeError("probe_at_resync must be boolean")
+    return ["--probe-at-resync"] if enabled else []
 
 
 def main():
@@ -156,7 +164,7 @@ def main():
             command = [sys.executable, "-u", str(Path(__file__).with_name("router-resync-test.py")), "run",
                        "--context", "admin", "--cluster-observer", "--results-dir", str(root / stage["name"]),
                        "--mode", stage["mode"], "--count", str(stage["count"]), "--node", plan["router_node"],
-                       "--resync-seconds", str(stage["resync_seconds"]), "--probe-at-resync", *stage_options(stage)]
+                       "--resync-seconds", str(stage["resync_seconds"]), *probe_flags(stage), *stage_options(stage)]
             for name in ("baseline", "candidate"):
                 command += [f"--{name}-image", plan["images"][name]["reference"],
                             f"--{name}-source", plan["images"][name]["source"]]
