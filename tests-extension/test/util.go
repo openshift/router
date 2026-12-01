@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/ioutil"
@@ -206,6 +207,12 @@ func EnsureCustomIngressControllerAvailable(oc *exutil.CLI, icName string) {
 		Logf("The description of ingresscontroller %v is:\n%v", icName, output)
 	}
 	compat_otp.AssertWaitPollNoErr(err, fmt.Sprintf("max time reached but ingresscontroller %v is not available", icName))
+}
+
+// CleanupIngressController deletes a test-owned IngressController and fails
+// the spec if deletion does not succeed.
+func CleanupIngressController(oc *exutil.CLI, ingctrl IngressControllerDescription) {
+	o.Expect(ingctrl.Delete(oc)).To(o.Succeed(), "failed to delete ingresscontroller %s", ingctrl.Name)
 }
 
 func EnsureRouteIsAdmittedByIngressController(oc *exutil.CLI, ns, routeName, icName string) {
@@ -671,6 +678,22 @@ func PatchResourceAsAdminAnyType(oc *exutil.CLI, ns, resource, patch, typ string
 	o.Expect(err).NotTo(o.HaveOccurred())
 }
 
+// SetRouteDestinationCA sets the destination CA of a reencrypt route.
+func SetRouteDestinationCA(oc *exutil.CLI, ns, routeName, caPEM string) {
+	patch, err := json.Marshal(map[string]interface{}{
+		"spec": map[string]interface{}{
+			"tls": map[string]interface{}{
+				"destinationCACertificate": caPEM,
+			},
+		},
+	})
+	o.Expect(err).NotTo(o.HaveOccurred(), "failed to build the destination CA patch for route %s", routeName)
+	// Bound the patch so a stalled API request cannot block the checks that follow.
+	_, err = RunOcCommandWithTimeout(oc.AsAdmin().WithoutNamespace().Run("patch").Args(
+		"route/"+routeName, "-n", ns, "-p", string(patch), "--type=merge"))
+	o.Expect(err).NotTo(o.HaveOccurred(), "failed to set the destination CA of route %s", routeName)
+}
+
 func CreateRoute(oc *exutil.CLI, ns, routeType, routeName, serviceName string, extraParas []string) {
 	if routeType == "http" {
 		cmd := []string{"-n", ns, "service", serviceName, "--name=" + routeName}
@@ -961,6 +984,40 @@ func EnsureClusterOperatorNormal(oc *exutil.CLI, coName string, healthyThreshold
 	compat_otp.AssertWaitPollNoErr(waitErr, fmt.Sprintf("reached max time allowed but CO %v is still abnoraml.", coName))
 }
 
+// CheckRouteCertificationInRouterPod waits for a route certificate file to be
+// present or absent in the router pod and returns the listing that matched.
+func CheckRouteCertificationInRouterPod(oc *exutil.CLI, ns, routeName, routerpod, certType, option string) string {
+	var certCfg, cmd string
+	certName := fmt.Sprintf("%s:%s.pem", ns, routeName)
+	switch {
+	case option == "--noCert" && certType == "cacerts":
+		cmd = "ls /var/lib/haproxy/router/cacerts/"
+	case option != "--noCert" && certType != "cacerts":
+		cmd = "ls --full-time /var/lib/haproxy/router/certs/" + certName
+	case option != "--noCert" && certType == "cacerts":
+		cmd = "ls --full-time /var/lib/haproxy/router/cacerts/" + certName
+	default:
+		cmd = "ls /var/lib/haproxy/router/certs/"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	waitErr := wait.PollUntilContextTimeout(ctx, 3*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		var err error
+		certCfg, err = runOcExecCommand(ctx, oc, []string{"-n", "openshift-ingress", routerpod, "--", "bash", "-c", cmd})
+		if err != nil {
+			Logf("failed to inspect route certificate %s, retrying: %v", certName, err)
+			return false, nil
+		}
+		if option == "--hasCert" {
+			return strings.Contains(certCfg, certName), nil
+		}
+		return !strings.Contains(certCfg, certName), nil
+	})
+	compat_otp.AssertWaitPollNoErr(waitErr, fmt.Sprintf("route certificate %s did not reach option %s", certName, option))
+	return certCfg
+}
+
 // ReadPodData searches the specific data from the given pod
 func ReadPodData(oc *exutil.CLI, podname string, ns string, executeCmd string, searchString string) string {
 	cmd := fmt.Sprintf("%s | grep \"%s\"", executeCmd, searchString)
@@ -1034,9 +1091,11 @@ func waitForOutsideCurl(url, curlOptions, expected string, matches func(string) 
 	})
 	// For debugging: print verbose result of curl if timeout
 	if waitErr != nil {
-		debug_cmd := fmt.Sprintf(`curl --suppress-connect-headers --connect-timeout 10 --max-time 15 -s -v %s %s 2>&1`, curlOptions, url)
-		Logf("the debug command is: %s", debug_cmd)
-		result, err := exec.Command("bash", "-c", debug_cmd).Output()
+		debugCmd := fmt.Sprintf(`curl --suppress-connect-headers --connect-timeout 10 --max-time 15 -s -v %s %s 2>&1`, curlOptions, url)
+		Logf("the debug command is: %s", debugCmd)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		result, err := exec.CommandContext(ctx, "bash", "-c", debugCmd).CombinedOutput()
 		Logf("debug: the result of curl is %s and err is %v", result, err)
 	}
 	compat_otp.AssertWaitPollNoErr(waitErr, fmt.Sprintf("max time reached waiting for %q from %s", expected, url))
@@ -1072,10 +1131,17 @@ func WaitForCurl(oc *exutil.CLI, podName, baseDomain string, routestring string,
 
 // GetRouteHost gets the route hostname
 func GetRouteHost(oc *exutil.CLI, ns, routeName string) string {
-	host, err := oc.AsAdmin().WithoutNamespace().Run("get").Args("route", routeName, "-n", ns, `-ojsonpath={.spec.host}`).Output()
+	host, err := RunOcCommandWithTimeout(oc.AsAdmin().WithoutNamespace().Run("get").Args("route", routeName, "-n", ns, `-ojsonpath={.spec.host}`))
 	o.Expect(err).NotTo(o.HaveOccurred())
 	Logf("the host of the route %v is %v.", routeName, host)
 	return host
+}
+
+// GetRoutePath gets the route path.
+func GetRoutePath(oc *exutil.CLI, ns, routeName string) string {
+	path, err := RunOcCommandWithTimeout(oc.AsAdmin().WithoutNamespace().Run("get").Args("route", routeName, "-n", ns, `-ojsonpath={.spec.path}`))
+	o.Expect(err).NotTo(o.HaveOccurred())
+	return path
 }
 
 // GetRoutes gets the route detail
@@ -1166,6 +1232,14 @@ func runStartedProcessWithContextOutputs(ctx context.Context, process *exec.Cmd,
 	}
 }
 
+// RunOcCommandWithTimeout runs a configured oc command with a two-minute
+// deadline. It stops and reaps a stalled child before returning the timeout error.
+func RunOcCommandWithTimeout(cmd *exutil.CLI) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	return runOcCommandWithContext(ctx, cmd)
+}
+
 // runOcCommandWithContext returns combined output for callers that match on
 // either stream.
 func runOcCommandWithContext(ctx context.Context, cmd *exutil.CLI) (string, error) {
@@ -1183,6 +1257,15 @@ func runOcCommandWithContext(ctx context.Context, cmd *exutil.CLI) (string, erro
 // runOcExecCommand runs an oc exec command with a bounded context.
 func runOcExecCommand(ctx context.Context, oc *exutil.CLI, args []string) (string, error) {
 	return runOcCommandWithContext(ctx, oc.AsAdmin().WithoutNamespace().Run("exec").Args(args...))
+}
+
+// CopyToPod copies a local path into a pod with a bounded deadline so a
+// stalled stream cannot block the spec indefinitely.
+func CopyToPod(oc *exutil.CLI, ns, source, dest string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, err := runOcCommandWithContext(ctx, oc.AsAdmin().WithoutNamespace().Run("cp").Args("-n", ns, source, dest))
+	return err
 }
 
 // RepeatCmdOnClient executes a command on the internal or external client for the desired times.
@@ -1722,18 +1805,23 @@ func EnsureHaproxyBlockConfigNotMatchRegexp(oc *exutil.CLI, routerPod, blockStar
 	return config
 }
 
-// CheckDcmBackendConfig verifies that a DCM backend contains the expected
-// static server and dynamic-cookie configuration.
+// CheckDcmBackendConfig waits for a DCM backend to contain the expected static
+// server and dynamic-cookie configuration.
 func CheckDcmBackendConfig(oc *exutil.CLI, routerPod, backend string) {
-	backendCfg := GetBlockConfig(oc, routerPod, backend)
-	o.Expect(backendCfg).Should(o.And(
-		o.MatchRegexp(`server pod:.+`),
-		o.MatchRegexp(`dynamic-cookie-key [0-9a-zA-Z]+`)))
-
-	// Passthrough backends do not receive a dynamic cookie.
-	if !strings.Contains(backend, "be_tcp") {
-		o.Expect(backendCfg).To(o.MatchRegexp(`cookie.+dynamic`))
-	}
+	var backendCfg string
+	waitErr := wait.Poll(2*time.Second, time.Minute, func() (bool, error) {
+		backendCfg = GetBlockConfig(oc, routerPod, backend)
+		if !regexp.MustCompile(`server pod:.+`).MatchString(backendCfg) ||
+			!regexp.MustCompile(`dynamic-cookie-key [0-9a-zA-Z]+`).MatchString(backendCfg) {
+			return false, nil
+		}
+		// Passthrough backends do not receive a dynamic cookie.
+		if !strings.Contains(backend, "be_tcp") && !regexp.MustCompile(`cookie.+dynamic`).MatchString(backendCfg) {
+			return false, nil
+		}
+		return true, nil
+	})
+	compat_otp.AssertWaitPollNoErr(waitErr, fmt.Sprintf("DCM backend %s did not reach the expected configuration", backend))
 }
 
 // CheckDcmUpEndpoints runs a HAProxy state command and verifies that the
@@ -1754,7 +1842,7 @@ func CheckDcmUpEndpoints(oc *exutil.CLI, routerPod, stateCmd string, replicas in
 // CheckRouterReloadedLogs verifies whether DCM handled an endpoint change
 // without an unnecessary full router reload and returns the current reload count.
 func CheckRouterReloadedLogs(oc *exutil.CLI, routerPod string, initialReloads int, initialStates, currentStates string) int {
-	newStaticEndpoint := isNewStaticEndpointAdded(initialStates, currentStates)
+	newStaticEndpoint := isNewStaticEndpointAdded(oc, routerPod, initialStates, currentStates)
 	log, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args("-n", "openshift-ingress", routerPod).Output()
 	o.Expect(err).NotTo(o.HaveOccurred(), "failed to read router logs")
 	currentReloads := strings.Count(log, `"msg"="router reloaded"`)
@@ -1772,22 +1860,28 @@ func CheckRouterReloadedLogs(oc *exutil.CLI, routerPod string, initialReloads in
 	return currentReloads
 }
 
-// isNewStaticEndpointAdded reports whether a non-dynamic endpoint appeared.
-func isNewStaticEndpointAdded(initialStates, currentStates string) bool {
-	upEndpointRegexp := regexp.MustCompile(`([0-9.\[\]:a-zA-Z]+ UP)`)
-	initialUpEndpoints := ""
-	for _, entry := range strings.Split(initialStates, "\n") {
-		if match := upEndpointRegexp.FindStringSubmatch(entry); len(match) > 1 {
-			initialUpEndpoints += match[1] + " "
-		}
-	}
-	for _, entry := range strings.Split(currentStates, "\n") {
-		match := upEndpointRegexp.FindStringSubmatch(entry)
-		if len(match) <= 1 || strings.Contains(entry, "dynamic-pod") {
+// isNewStaticEndpointAdded reports whether a server rendered into
+// haproxy.config, as opposed to one that DCM added at runtime, appeared. DCM
+// endpoint IDs have no fixed prefix, so a server counts as static only when it
+// is also present in the rendered backend configuration.
+func isNewStaticEndpointAdded(oc *exutil.CLI, routerPod, initialStates, currentStates string) bool {
+	initialServers := haproxyUpServers(initialStates)
+	renderedByBackend := map[string]map[string]bool{}
+	for server := range haproxyUpServers(currentStates) {
+		if initialServers[server] {
 			continue
 		}
-		if !strings.Contains(initialUpEndpoints, match[1]) {
-			Logf("new static endpoint %s was added to the backend", match[1])
+		backend, name, ok := strings.Cut(server, "/")
+		if !ok {
+			continue
+		}
+		rendered, found := renderedByBackend[backend]
+		if !found {
+			rendered = RenderedHaproxyServerNames(oc, routerPod, backend)
+			renderedByBackend[backend] = rendered
+		}
+		if rendered[name] {
+			Logf("new static endpoint %s was added to the backend", server)
 			return true
 		}
 	}
@@ -1795,13 +1889,165 @@ func isNewStaticEndpointAdded(initialStates, currentStates string) bool {
 	return false
 }
 
+// haproxyUpServers returns the "<backend>/<server>" identifiers of the UP
+// servers in a DCMServerStateCommand result.
+func haproxyUpServers(states string) map[string]bool {
+	servers := map[string]bool{}
+	for _, line := range strings.Split(states, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || fields[4] != "UP" {
+			continue
+		}
+		servers[fields[0]+"/"+fields[2]] = true
+	}
+	return servers
+}
+
+// CheckDcmDynamicServerForPods verifies that DCM added the backend servers for
+// the expected pods without them being rendered. renderedServers must be a
+// snapshot of RenderedHaproxyServerNames taken before the pods appeared: DCM
+// endpoint IDs have no fixed prefix, so a server counts as DCM-added when it is
+// UP at runtime but absent from that snapshot.
+func CheckDcmDynamicServerForPods(oc *exutil.CLI, routerPod, backend string, renderedServers map[string]bool, podNames []string) {
+	expectedIPs := make(map[string]bool, len(podNames))
+	for _, podName := range podNames {
+		if ip := net.ParseIP(GetPodAddress(oc, podName, oc.Namespace())); ip != nil {
+			expectedIPs[ip.String()] = true
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	var (
+		lastState   string
+		lastUP      int
+		lastDynamic int
+	)
+	waitErr := wait.PollUntilContextTimeout(ctx, 2*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		state, err := runOcExecCommand(ctx, oc, []string{"-n", "openshift-ingress", routerPod, "--", "bash", "-c", DCMServerStateCommand(backend)})
+		if err != nil {
+			return false, nil
+		}
+		lastState = state
+		upIPs, dcmServers := dcmServerState(state, renderedServers)
+		lastUP, lastDynamic = 0, len(dcmServers)
+		for ip := range expectedIPs {
+			if upIPs[ip] {
+				lastUP++
+			}
+		}
+		return lastUP == len(expectedIPs) && lastDynamic > 0, nil
+	})
+	compat_otp.AssertWaitPollNoErr(waitErr, fmt.Sprintf(
+		"backend %s: wanted all %d expected pods UP and at least one server added after the configuration snapshot, "+
+			"observed %d UP and %d server(s) absent from %v; last runtime state:\n%s",
+		backend, len(expectedIPs), lastUP, lastDynamic, renderedServers, lastState))
+}
+
+// dcmServerState returns the addresses of the UP servers in a HAProxy runtime
+// state dump and the names of those that are absent from the rendered
+// configuration, i.e. the servers DCM added at runtime.
+func dcmServerState(state string, renderedServers map[string]bool) (map[string]bool, map[string]bool) {
+	upIPs := map[string]bool{}
+	dcmServers := map[string]bool{}
+	for _, line := range strings.Split(state, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || fields[4] != "UP" {
+			continue
+		}
+		addr := net.ParseIP(strings.Trim(fields[3], "[]"))
+		if addr == nil {
+			continue
+		}
+		upIPs[addr.String()] = true
+		if !renderedServers[fields[2]] {
+			dcmServers[fields[2]] = true
+		}
+	}
+	return upIPs, dcmServers
+}
+
+// RenderedHaproxyServerNames returns the names of the servers declared in the
+// rendered haproxy.config block for the given backend. Take a snapshot before
+// scaling an endpoint set so that CheckDcmDynamicServerForPods can tell which
+// servers appeared after the configuration was rendered.
+func RenderedHaproxyServerNames(oc *exutil.CLI, routerPod, backend string) map[string]bool {
+	names := map[string]bool{}
+	for _, line := range strings.Split(GetBlockConfig(oc, routerPod, backend), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "server" {
+			names[fields[1]] = true
+		}
+	}
+	return names
+}
+
+// CheckHaproxyRouteBackendMapping verifies that a route hostname and path map
+// to the expected backend in HAProxy runtime map state.
+func CheckHaproxyRouteBackendMapping(oc *exutil.CLI, routerPod, mapFile, host, path, backend string) {
+	expectedKey := expectedRouteRegexp(host, path)
+	cmd := fmt.Sprintf(`printf 'show map %s\n' | socat stdio /var/lib/haproxy/run/haproxy.sock`, mapFile)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	waitErr := wait.PollUntilContextTimeout(ctx, 2*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		state, err := runOcExecCommand(ctx, oc, []string{"-n", "openshift-ingress", routerPod, "--", "bash", "-c", cmd})
+		if err != nil {
+			return false, nil
+		}
+		for _, line := range strings.Split(state, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 && fields[1] == expectedKey && fields[2] == backend {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	compat_otp.AssertWaitPollNoErr(waitErr, fmt.Sprintf("host %s path %s did not map to backend %s in %s", host, path, backend, mapFile))
+}
+
+// expectedRouteRegexp mirrors the router's non-wildcard GenerateRouteRegexp
+// rules for the host, optional port, and path.
+func expectedRouteRegexp(host, path string) string {
+	hostRE := regexp.QuoteMeta(host) + `\.?`
+	portRE := `(:[0-9]+)?`
+	var pathRE, subpathRE string
+	switch {
+	case len(strings.TrimRight(path, "/")) == 0:
+		pathRE = ""
+		subpathRE = "(/.*)?"
+	case strings.HasSuffix(path, "/"):
+		pathRE = regexp.QuoteMeta(path)
+		subpathRE = "(.*)?"
+	default:
+		pathRE = regexp.QuoteMeta(path)
+		subpathRE = "(/.*)?"
+	}
+	pathRE = strings.ReplaceAll(pathRE, ` `, `\x20`)
+	pathRE = strings.ReplaceAll(pathRE, "\t", `\t`)
+	pathRE = strings.ReplaceAll(pathRE, "\r", `\r`)
+	pathRE = strings.ReplaceAll(pathRE, "\n", `\n`)
+	return "^" + hostRE + portRE + pathRE + subpathRE + "$"
+}
+
 // CheckDcmServersAccessible repeats a request until every pod in podList has
 // answered at least once. Duration is measured in seconds.
-func CheckDcmServersAccessible(oc *exutil.CLI, curlCmd, podList []string, durationSeconds, repeatTimes int) {
-	_, result := RepeatCmdOnClient(oc, curlCmd, podList, durationSeconds, repeatTimes)
-	for _, count := range result {
-		o.Expect(count).To(o.BeNumerically(">", 0))
-	}
+func CheckDcmServersAccessible(oc *exutil.CLI, curlCmd, podList []string, durationSeconds, _ int) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(durationSeconds)*time.Second)
+	defer cancel()
+	seen := make(map[string]bool, len(podList))
+	waitErr := wait.PollWithContext(ctx, time.Second, time.Duration(durationSeconds)*time.Second, func(ctx context.Context) (bool, error) {
+		output, err := runOcExecCommand(ctx, oc, curlCmd)
+		if err != nil {
+			Logf("request to dynamic server failed, retrying: %v; output: %s", err, output)
+			return false, nil
+		}
+		for _, pod := range podList {
+			if strings.Contains(output, pod) {
+				seen[pod] = true
+			}
+		}
+		return len(seen) == len(podList), nil
+	})
+	compat_otp.AssertWaitPollNoErr(waitErr, fmt.Sprintf("pods %v did not all respond within %d seconds", podList, durationSeconds))
 }
 
 // EnsureHaproxyBlockConfigMatchRegexp waits until HAProxy config contains each regular expression.
@@ -2038,6 +2284,25 @@ func CurlResolve(host string, port int, address string) string {
 		address = "[" + address + "]"
 	}
 	return fmt.Sprintf("%s:%d:%s", host, port, address)
+}
+
+// RouterPodHTTPSCurlArgs builds a bounded HTTPS status probe directed at a
+// router pod, preserving the route hostname for SNI and HTTP routing. routerEnv
+// is the output of ReadPodEnvVars for that pod. Direct probes bypass the load
+// balancer, so they must supply its PROXY header when the listener requires it.
+func RouterPodHTTPSCurlArgs(host, address, routerEnv string) []string {
+	args := []string{"-skS", "--noproxy", "*", "--connect-timeout", "10", "--max-time", "20", "-o", "/dev/null", "-w", "%{http_code}"}
+	for _, line := range strings.Split(routerEnv, "\n") {
+		name, value, _ := strings.Cut(line, "=")
+		if name == "ROUTER_USE_PROXY_PROTOCOL" {
+			// Match the template's isTrue handling, including 1 and TRUE.
+			if enabled, _ := strconv.ParseBool(value); enabled {
+				args = append(args, "--haproxy-protocol")
+			}
+			break
+		}
+	}
+	return append(args, "--resolve", CurlResolve(host, 443, address), "https://"+host)
 }
 
 // WaitForOutsideCurlStatus waits for the actual response status before callers
