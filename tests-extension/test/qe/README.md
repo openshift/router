@@ -544,6 +544,23 @@ conformance coverage, run the parallel and serial conformance suites instead.
   --max-concurrency=1
 ```
 
+OCP-78239 starts with two Ready backend replicas before creating the routes,
+so health checks are configured before the measured scale-up. This avoids the
+single-server health-check transition, which can require a reload on routers
+that cannot enable health checks on an existing rendered server. After both
+backends have two UP runtime endpoints, the test polls HAProxy's runtime stats
+until both backend rows report `roundrobin` in the same response. Checking the
+rendered file alone is insufficient because it is written before the reload
+completes. After the reload count settles, the test records the baseline and
+rendered servers and requires the reload count to stay unchanged while the
+deployment scales from two to eight replicas. It also requires a non-zero baseline reload
+count (so a changed router log message cannot make the check pass vacuously)
+and confirms the rendered `haproxy.config` still lists only the original
+servers after scaling. This proves DCM added the new backend servers without a
+full reload; it does not assert that scaling from one replica is reload-free.
+A snapshot-only assertion could not distinguish dynamic updates from a full
+reload.
+
 ### Run Only `route-admission.go` Tests
 
 ```bash
