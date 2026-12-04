@@ -3009,11 +3009,11 @@
     },
     "source": "openshift:payload:router",
     "codeLocations": [
-      "test/qe/dynamic_config_manager.go:17",
+      "test/qe/dynamic_config_manager.go:18",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:23"
+      "test/qe/dynamic_config_manager.go:24"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3038,11 +3038,11 @@
     },
     "source": "openshift:payload:router",
     "codeLocations": [
-      "test/qe/dynamic_config_manager.go:17",
+      "test/qe/dynamic_config_manager.go:18",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:72"
+      "test/qe/dynamic_config_manager.go:73"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3067,11 +3067,11 @@
     },
     "source": "openshift:payload:router",
     "codeLocations": [
-      "test/qe/dynamic_config_manager.go:17",
+      "test/qe/dynamic_config_manager.go:18",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:208"
+      "test/qe/dynamic_config_manager.go:209"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3096,11 +3096,11 @@
     },
     "source": "openshift:payload:router",
     "codeLocations": [
-      "test/qe/dynamic_config_manager.go:17",
+      "test/qe/dynamic_config_manager.go:18",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:340"
+      "test/qe/dynamic_config_manager.go:341"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3125,11 +3125,11 @@
     },
     "source": "openshift:payload:router",
     "codeLocations": [
-      "test/qe/dynamic_config_manager.go:17",
+      "test/qe/dynamic_config_manager.go:18",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:476"
+      "test/qe/dynamic_config_manager.go:477"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3154,11 +3154,11 @@
     },
     "source": "openshift:payload:router",
     "codeLocations": [
-      "test/qe/dynamic_config_manager.go:17",
+      "test/qe/dynamic_config_manager.go:18",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:612"
+      "test/qe/dynamic_config_manager.go:613"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3183,11 +3183,11 @@
     },
     "source": "openshift:payload:router",
     "codeLocations": [
-      "test/qe/dynamic_config_manager.go:17",
+      "test/qe/dynamic_config_manager.go:18",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:749"
+      "test/qe/dynamic_config_manager.go:750"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3212,11 +3212,11 @@
     },
     "source": "openshift:payload:router",
     "codeLocations": [
-      "test/qe/dynamic_config_manager.go:17",
+      "test/qe/dynamic_config_manager.go:18",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:831"
+      "test/qe/dynamic_config_manager.go:840"
     ],
     "lifecycle": "informing",
     "environmentSelector": {

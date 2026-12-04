@@ -544,6 +544,12 @@ conformance coverage, run the parallel and serial conformance suites instead.
   --max-concurrency=1
 ```
 
+OCP-78239 records the router's full-reload log count after route creation
+settles and requires it to stay unchanged while the backend deployment scales
+from one to eight replicas. This proves DCM added the new backend servers
+without re-rendering `haproxy.config`, which a snapshot-only assertion could not
+distinguish from a full reload.
+
 ### Run Only `route-admission.go` Tests
 
 ```bash
