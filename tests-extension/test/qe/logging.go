@@ -50,10 +50,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 
 		compat_otp.By("1.0 Create a custom IC for logging http cookies with the specific prefix")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
-		defer func() {
-			o.Expect(ingctrl.Delete(oc)).NotTo(o.HaveOccurred(), "OCP-34166: 1.0 Create a custom IC for logging http cookies with the specific prefix")
-		}()
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
@@ -122,10 +120,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 
 		compat_otp.By("1.0: Create a custom IC for logging http requests")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
-		defer func() {
-			o.Expect(ingctrl.Delete(oc)).NotTo(o.HaveOccurred(), "OCP-34188: 1.0: Create a custom IC for logging http requests")
-		}()
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
@@ -202,10 +198,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 
 		compat_otp.By("1.0 Create a custom IC for logging http headers with the specified maxLength")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
-		defer func() {
-			o.Expect(ingctrl.Delete(oc)).NotTo(o.HaveOccurred(), "OCP-34191: 1.0 Create a custom IC for logging http headers with the specified maxLength")
-		}()
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
