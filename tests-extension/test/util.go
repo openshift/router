@@ -1839,13 +1839,53 @@ func CheckDcmUpEndpoints(oc *exutil.CLI, routerPod, stateCmd string, replicas in
 	return currentStates
 }
 
+// RouterReloadCount returns the number of full router reloads logged by the
+// given router pod.
+func RouterReloadCount(oc *exutil.CLI, routerPod string) int {
+	log, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args("-n", "openshift-ingress", routerPod).Output()
+	o.Expect(err).NotTo(o.HaveOccurred(), "failed to read router logs")
+	return strings.Count(log, `"msg"="router reloaded"`)
+}
+
+// WaitForRouterReloadCountStable waits until the full-router reload count has
+// not changed for stableFor and returns the settled count. Call it before
+// asserting that a later operation does not reload the router so a reload from
+// an earlier step is not mistaken for one caused by the operation.
+func WaitForRouterReloadCountStable(oc *exutil.CLI, routerPod string, stableFor, timeout time.Duration) int {
+	var (
+		lastCount   = -1
+		lastChange  = time.Now()
+		stableCount int
+	)
+	err := wait.PollUntilContextTimeout(context.Background(), 2*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
+		stableCount = RouterReloadCount(oc, routerPod)
+		if stableCount != lastCount {
+			lastCount = stableCount
+			lastChange = time.Now()
+			return false, nil
+		}
+		return time.Since(lastChange) >= stableFor, nil
+	})
+	compat_otp.AssertWaitPollNoErr(err, "router reload count did not stabilize")
+	return stableCount
+}
+
+// CheckNoRouterReload fails if the router performs a full reload during
+// duration. DCM must add dynamic servers without re-rendering haproxy.config,
+// so any reload after the baseline indicates the static configuration path was
+// taken instead.
+func CheckNoRouterReload(oc *exutil.CLI, routerPod string, initialReloads int, duration time.Duration) {
+	o.Consistently(func() int {
+		return RouterReloadCount(oc, routerPod)
+	}, duration, 2*time.Second).Should(o.Equal(initialReloads),
+		"the router performed a full reload after the backend change; DCM should update dynamic servers without reloading")
+}
+
 // CheckRouterReloadedLogs verifies whether DCM handled an endpoint change
 // without an unnecessary full router reload and returns the current reload count.
 func CheckRouterReloadedLogs(oc *exutil.CLI, routerPod string, initialReloads int, initialStates, currentStates string) int {
 	newStaticEndpoint := isNewStaticEndpointAdded(oc, routerPod, initialStates, currentStates)
-	log, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args("-n", "openshift-ingress", routerPod).Output()
-	o.Expect(err).NotTo(o.HaveOccurred(), "failed to read router logs")
-	currentReloads := strings.Count(log, `"msg"="router reloaded"`)
+	currentReloads := RouterReloadCount(oc, routerPod)
 	Logf("DCM reload check: newStaticEndpoint=%v initialReloads=%d currentReloads=%d", newStaticEndpoint, initialReloads, currentReloads)
 	if newStaticEndpoint {
 		// A new non-dynamic server can only appear after the router re-rendered its

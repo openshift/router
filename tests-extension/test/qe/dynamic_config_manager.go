@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	g "github.com/onsi/ginkgo/v2"
 	o "github.com/onsi/gomega"
@@ -806,6 +807,11 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		httpRendered := util.RenderedHaproxyServerNames(oc, routerpod, httpBackend)
 		reenRendered := util.RenderedHaproxyServerNames(oc, routerpod, reenBackend)
 
+		compat_otp.By("5.1 Record the settled full-router reload count before scaling")
+		// Route creation and annotation changes can still be reloading the router
+		// here; settle those first so only the scale-up is measured below.
+		initialReloads := util.WaitForRouterReloadCountStable(oc, routerpod, 5*time.Second, 2*time.Minute)
+
 		compat_otp.By("6.0 Scale up the deployment with the desired replicas strconv.Itoa(desiredReplicas)")
 		podList := util.ScaleDeploy(oc, ns, srvdmInfo, desiredReplicas)
 		util.WaitForOutputEquals(oc, ns, "deployment/"+srvdmInfo, "{.status.availableReplicas}", strconv.Itoa(desiredReplicas))
@@ -824,6 +830,9 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		util.CheckDcmBackendConfig(oc, routerpod, reenBackend)
 		util.CheckDcmDynamicServerForPods(oc, routerpod, reenBackend, reenRendered, podList)
 		util.CheckDcmServersAccessible(oc, curlCmd, podList, 180, desiredReplicas)
+
+		compat_otp.By("9.0 Verify the scale-up added dynamic servers without a full router reload")
+		util.CheckNoRouterReload(oc, routerpod, initialReloads, 10*time.Second)
 	})
 
 	// OCPBUGS-75009(https://redhat.atlassian.net/browse/OCPBUGS-75009)
