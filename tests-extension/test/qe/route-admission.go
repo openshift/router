@@ -48,8 +48,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		customTemp = util.CopyFixture(customTemp)
 		ingctrl.Template = customTemp
 		util.UpdateFilebySedCmd(customTemp, "Strict", "InterNamespaceAllowed")
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 		custContPod := util.GetOneNewRouterPodFromRollingUpdate(oc, ingctrl.Name)
 
@@ -151,8 +151,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 
 		compat_otp.By("1. Create a custom ingresscontroller")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("2. Check the ROUTER_DISABLE_NAMESPACE_OWNERSHIP_CHECK env variable, which should be false")
@@ -225,8 +225,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		customTemp = util.CopyFixture(customTemp)
 		ingctrl.Template = customTemp
 		util.UpdateFilebySedCmd(customTemp, "WildcardsDisallowed", "WildcardsAllowed")
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 		routehost := "wildcard." + ns + "." + ingctrl.Domain
 		anyhost := "any." + ns + "." + ingctrl.Domain
@@ -278,8 +278,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("1. Create a custom ingresscontroller")
 		ns := oc.Namespace()
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 		routehost := "wildcard." + ns + "." + ingctrl.Domain
 		custContPod := util.GetOneNewRouterPodFromRollingUpdate(oc, ingctrl.Name)

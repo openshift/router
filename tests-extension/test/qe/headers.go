@@ -52,8 +52,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("1.0 Create an custom IC with forwardedHeaderPolicy Append")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("2.0: Create a client pod, a deployment and the services in a namespace")
@@ -140,8 +140,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("1.0 Create an custom IC with forwardedHeaderPolicy Replace")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("2.0: Create a client pod, a deployment and the services in a namespace")
@@ -217,8 +217,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("1.0 Create an custom IC with default forwardedHeaderPolicy Append")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("2.0: Create a client pod, a deployment and the services in a namespace")
@@ -362,14 +362,14 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		o.Expect(err).NotTo(o.HaveOccurred(), "OCP-62528: Sign the user CSR and generate the certificate")
 
 		compat_otp.By("Create a custom ingresscontroller")
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("create configmap client-ca-xxxxx in namespace openshift-config")
 		cmFile := "ca-bundle.pem=" + name + "-ca.pem"
-		defer util.DeleteConfigMap(oc, "openshift-config", "client-ca-"+ingctrl.Name)
 		util.CreateConfigMapFromFile(oc, "openshift-config", "client-ca-"+ingctrl.Name, cmFile)
+		defer util.DeleteConfigMap(oc, "openshift-config", "client-ca-"+ingctrl.Name)
 
 		compat_otp.By("patch the ingresscontroller to enable client certificate with required policy")
 		util.PatchResourceAsAdmin(oc, ingctrl.Namespace, ingctrlResource, "{\"spec\":{\"clientTLS\":{\"clientCA\":{\"name\":\"client-ca-"+ingctrl.Name+"\"},\"clientCertificatePolicy\":\"Required\"}}}")
@@ -510,8 +510,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create a custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		compat_otp.By("Create a client pod, a backend pod and its service resources")
@@ -639,8 +639,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create a custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("Create a client pod, a backend pod and its service resources")
@@ -863,8 +863,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create a custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("Create a client pod, a backend pod and its service resources")
@@ -993,8 +993,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create a custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("Create a backend pod and its service resources")
@@ -1123,8 +1123,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create a custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("Create a client pod, a backend pod and its service resources")
@@ -1334,14 +1334,14 @@ DNS.2 = *.%s.%s.svc
 		o.Expect(err).NotTo(o.HaveOccurred(), "OCP-66662: 1.3: Create the extension file, then create the destination certification")
 
 		compat_otp.By("Create a custom ingresscontroller")
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("create configmap client-ca-xxxxx in namespace openshift-config")
 		cmFile := "ca-bundle.pem=" + name + "-ca.pem"
-		defer util.DeleteConfigMap(oc, "openshift-config", "client-ca-"+ingctrl.Name)
 		util.CreateConfigMapFromFile(oc, "openshift-config", "client-ca-"+ingctrl.Name, cmFile)
+		defer util.DeleteConfigMap(oc, "openshift-config", "client-ca-"+ingctrl.Name)
 
 		compat_otp.By("patch the ingresscontroller to enable client certificate with required policy")
 		util.PatchResourceAsAdmin(oc, ingctrl.Namespace, ingctrlResource, "{\"spec\":{\"clientTLS\":{\"clientCA\":{\"name\":\"client-ca-"+ingctrl.Name+"\"},\"clientCertificatePolicy\":\"Required\"}}}")
@@ -1537,14 +1537,14 @@ DNS.2 = *.%s.%s.svc
 		o.Expect(err).NotTo(o.HaveOccurred(), "OCP-67009: Sign the user CSR and generate the certificate")
 
 		compat_otp.By("Create a custom ingresscontroller")
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("create configmap client-ca-xxxxx in namespace openshift-config")
 		cmFile := "ca-bundle.pem=" + name + "-ca.pem"
-		defer util.DeleteConfigMap(oc, "openshift-config", "client-ca-"+ingctrl.Name)
 		util.CreateConfigMapFromFile(oc, "openshift-config", "client-ca-"+ingctrl.Name, cmFile)
+		defer util.DeleteConfigMap(oc, "openshift-config", "client-ca-"+ingctrl.Name)
 
 		compat_otp.By("patch the ingresscontroller to enable client certificate with required policy")
 		util.PatchResourceAsAdmin(oc, ingctrl.Namespace, ingctrlResource, "{\"spec\":{\"clientTLS\":{\"clientCA\":{\"name\":\"client-ca-"+ingctrl.Name+"\"},\"clientCertificatePolicy\":\"Required\"}}}")
@@ -1771,14 +1771,14 @@ DNS.2 = *.%s.%s.svc
 		o.Expect(err).NotTo(o.HaveOccurred(), "OCP-67010: 1.3: Create the extension file, then create the destination certification")
 
 		compat_otp.By("Create a custom ingresscontroller")
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("create configmap client-ca-xxxxx in namespace openshift-config")
 		cmFile := "ca-bundle.pem=" + name + "-ca.pem"
-		defer util.DeleteConfigMap(oc, "openshift-config", "client-ca-"+ingctrl.Name)
 		util.CreateConfigMapFromFile(oc, "openshift-config", "client-ca-"+ingctrl.Name, cmFile)
+		defer util.DeleteConfigMap(oc, "openshift-config", "client-ca-"+ingctrl.Name)
 
 		compat_otp.By("patch the ingresscontroller to enable client certificate with required policy")
 		util.PatchResourceAsAdmin(oc, ingctrl.Namespace, ingctrlResource, "{\"spec\":{\"clientTLS\":{\"clientCA\":{\"name\":\"client-ca-"+ingctrl.Name+"\"},\"clientCertificatePolicy\":\"Required\"}}}")
@@ -1938,8 +1938,8 @@ DNS.2 = *.%s.%s.svc
 		compat_otp.By("1.0 Create a custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		compat_otp.By("2.0 Create a client pod, a backend pod and its service resources")

@@ -43,10 +43,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 
 		compat_otp.By("1.0 Create a custom ingresscontroller")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
-		defer func() {
-			o.Expect(ingctrl.Delete(oc)).NotTo(o.HaveOccurred(), "OCP-11903: 1.0 Create a custom ingresscontroller")
-		}()
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 

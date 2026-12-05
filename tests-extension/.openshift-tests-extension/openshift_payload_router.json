@@ -49,7 +49,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/cookies.go:108"
+      "test/qe/cookies.go:106"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -78,7 +78,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/cookies.go:151"
+      "test/qe/cookies.go:149"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -107,7 +107,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/cookies.go:193"
+      "test/qe/cookies.go:191"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -136,7 +136,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/cookies.go:236"
+      "test/qe/cookies.go:234"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -1410,7 +1410,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/logging.go:105"
+      "test/qe/logging.go:103"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -1439,7 +1439,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/logging.go:169"
+      "test/qe/logging.go:165"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -2906,6 +2906,93 @@
     }
   },
   {
+    "name": "[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge Component_Route-TLS The certs for the edge and reencrypt termination routes are removed when the routes are removed",
+    "labels": {
+      "OCP-12563": {}
+    },
+    "resources": {
+      "isolation": {
+        "taint": [
+          "parallel-running"
+        ],
+        "toleration": [
+          "parallel-running"
+        ]
+      }
+    },
+    "source": "openshift:payload:router",
+    "codeLocations": [
+      "test/qe/tls.go:16",
+      "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
+      "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
+      "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
+      "test/qe/tls.go:23"
+    ],
+    "lifecycle": "informing",
+    "environmentSelector": {
+      "include": "apiGroups.exists(api, api==\"config.openshift.io\")",
+      "exclude": "(externalConnectivity==\"Disconnected\") || (topology==\"External\")"
+    }
+  },
+  {
+    "name": "[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge Component_Route-TLS Default haproxy router can skip invalid certificate routes",
+    "labels": {
+      "OCP-12573": {}
+    },
+    "resources": {
+      "isolation": {
+        "taint": [
+          "parallel-running"
+        ],
+        "toleration": [
+          "parallel-running"
+        ]
+      }
+    },
+    "source": "openshift:payload:router",
+    "codeLocations": [
+      "test/qe/tls.go:16",
+      "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
+      "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
+      "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
+      "test/qe/tls.go:113"
+    ],
+    "lifecycle": "informing",
+    "environmentSelector": {
+      "include": "apiGroups.exists(api, api==\"config.openshift.io\")",
+      "exclude": "(externalConnectivity==\"Disconnected\") || (topology==\"External\")"
+    }
+  },
+  {
+    "name": "[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge Component_Route-TLS Route cannot be accessed if the backend cannot be matched by the default destination CA of router",
+    "labels": {
+      "OCP-14089": {}
+    },
+    "resources": {
+      "isolation": {
+        "taint": [
+          "parallel-running"
+        ],
+        "toleration": [
+          "parallel-running"
+        ]
+      }
+    },
+    "source": "openshift:payload:router",
+    "codeLocations": [
+      "test/qe/tls.go:16",
+      "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
+      "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
+      "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
+      "test/qe/tls.go:195"
+    ],
+    "lifecycle": "informing",
+    "environmentSelector": {
+      "include": "apiGroups.exists(api, api==\"config.openshift.io\")",
+      "exclude": "(externalConnectivity==\"Disconnected\") || (topology==\"External\")"
+    }
+  },
+  {
     "name": "[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge Component_Route-DCM Check whether required ENV variables are configured after enabling Dynamic Configuration Manager [Serial]",
     "labels": {
       "OCP-77862": {}
@@ -2955,7 +3042,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:74"
+      "test/qe/dynamic_config_manager.go:72"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -2984,7 +3071,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:212"
+      "test/qe/dynamic_config_manager.go:208"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3013,7 +3100,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:343"
+      "test/qe/dynamic_config_manager.go:340"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3042,7 +3129,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:481"
+      "test/qe/dynamic_config_manager.go:476"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3071,7 +3158,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:619"
+      "test/qe/dynamic_config_manager.go:612"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3100,7 +3187,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:758"
+      "test/qe/dynamic_config_manager.go:749"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
@@ -3129,7 +3216,7 @@
       "vendor/github.com/openshift/origin/test/extended/util/client.go:186",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:195",
       "vendor/github.com/openshift/origin/test/extended/util/client.go:161",
-      "test/qe/dynamic_config_manager.go:826"
+      "test/qe/dynamic_config_manager.go:831"
     ],
     "lifecycle": "informing",
     "environmentSelector": {
