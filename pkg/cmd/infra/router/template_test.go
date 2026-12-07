@@ -644,3 +644,50 @@ func TestResolveQAT(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveTLSCurves verifies that a requested list of TLS curves is used
+// as is, and that otherwise the default list depends on whether FIPS mode is
+// enabled.
+func TestResolveTLSCurves(t *testing.T) {
+	testCases := []struct {
+		name      string
+		requested string
+		fips      bool
+		fipsErr   error
+		expected  string
+	}{
+		{
+			name:     "not requested, FIPS disabled",
+			expected: "X25519MLKEM768:secp384r1:secp521r1",
+		},
+		{
+			name:     "not requested, FIPS enabled",
+			fips:     true,
+			expected: "SecP256r1MLKEM768:SecP384r1MLKEM1024:secp384r1:secp521r1",
+		},
+		{
+			name:     "not requested, FIPS unknown",
+			fipsErr:  errors.New("permission denied"),
+			expected: "SecP256r1MLKEM768:SecP384r1MLKEM1024:secp384r1:secp521r1",
+		},
+		{
+			name:      "requested, FIPS disabled",
+			requested: "X25519:P-256",
+			expected:  "X25519:P-256",
+		},
+		{
+			name:      "requested, FIPS enabled",
+			requested: "P-256:P-384",
+			fips:      true,
+			expected:  "P-256:P-384",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			isFIPSEnabled := func() (bool, error) { return tc.fips, tc.fipsErr }
+			if actual := resolveTLSCurves(tc.requested, isFIPSEnabled); actual != tc.expected {
+				t.Errorf("expected %q, got %q", tc.expected, actual)
+			}
+		})
+	}
+}

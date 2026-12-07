@@ -141,6 +141,9 @@ type templateRouter struct {
 	// enableQAT configures HAProxy to offload TLS operations to Intel
 	// QuickAssist Technology (QAT) devices.
 	enableQAT bool
+	// tlsCurves is the colon-separated list of TLS key exchange groups
+	// for HAProxy's ssl-default-bind-curves directive.
+	tlsCurves string
 }
 
 // templateRouterCfg holds all configuration items required to initialize the template router
@@ -171,6 +174,7 @@ type templateRouterCfg struct {
 	httpResponseHeaders           []HTTPHeader
 	httpRequestHeaders            []HTTPHeader
 	enableQAT                     bool
+	tlsCurves                     string
 }
 
 // templateConfig is a subset of the templateRouter information that should be passed to the template for generating
@@ -225,6 +229,10 @@ type templateData struct {
 	// EnableQAT configures HAProxy to offload TLS operations to Intel
 	// QuickAssist Technology (QAT) devices.
 	EnableQAT bool
+	// TLSCurves is the colon-separated list of TLS key exchange groups
+	// for HAProxy's ssl-default-bind-curves directive.  If it is empty,
+	// the directive is omitted.
+	TLSCurves string
 }
 
 func newTemplateRouter(cfg templateRouterCfg) (*templateRouter, error) {
@@ -291,6 +299,7 @@ func newTemplateRouter(cfg templateRouterCfg) (*templateRouter, error) {
 		httpResponseHeaders:           cfg.httpResponseHeaders,
 		httpRequestHeaders:            cfg.httpRequestHeaders,
 		enableQAT:                     cfg.enableQAT,
+		tlsCurves:                     cfg.tlsCurves,
 
 		metricReload:        metricsReload,
 		metricReloadFailure: metricReloadFailure,
@@ -675,6 +684,7 @@ func (r *templateRouter) writeConfig() error {
 			HTTPRequestHeaders:            r.httpRequestHeaders,
 			CertificateIndex:              certificateIndex,
 			EnableQAT:                     r.enableQAT,
+			TLSCurves:                     r.tlsCurves,
 		}
 		if err := template.Execute(file, data); err != nil {
 			file.Close()

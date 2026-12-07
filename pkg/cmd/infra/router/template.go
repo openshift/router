@@ -122,6 +122,7 @@ type TemplateRouter struct {
 	HTTPRequestHeadersString            string
 	HTTPRequestHeaders                  []templateplugin.HTTPHeader
 	EnableQAT                           bool
+	TLSCurves                           string
 
 	TemplateRouterConfigManager
 }
@@ -181,6 +182,7 @@ func (o *TemplateRouter) Bind(flag *pflag.FlagSet) {
 	flag.StringVar(&o.HTTPHeaderNameCaseAdjustmentsString, "http-header-name-case-adjustments", env("ROUTER_H1_CASE_ADJUST", ""), "A comma-delimited list of HTTP header names that should have their case adjusted. Each item must be a valid HTTP header name and should have the desired capitalization.")
 	flag.StringVar(&o.HTTPResponseHeadersString, "set-delete-http-response-header", env("ROUTER_HTTP_RESPONSE_HEADERS", ""), "A comma-delimited list of HTTP response header names and values that should be set/deleted.")
 	flag.BoolVar(&o.EnableQAT, "enable-qat", isTrue(env("ROUTER_QAT", "")), "Configure HAProxy to offload TLS operations to Intel QuickAssist Technology (QAT) devices.  Ignored if FIPS mode is enabled or cannot be determined.")
+	flag.StringVar(&o.TLSCurves, "tls-curves", env("ROUTER_CURVES", ""), "A colon-separated list of TLS key exchange groups for HAProxy, for example X25519MLKEM768:secp384r1.  If empty, a default list that excludes classical X25519 and P-256 is used; the default depends on whether FIPS mode is enabled.")
 	flag.StringVar(&o.HTTPRequestHeadersString, "set-delete-http-request-header", env("ROUTER_HTTP_REQUEST_HEADERS", ""), "A comma-delimited list of HTTP request header names and values that should be set/deleted.")
 
 	// deprecated flags
@@ -528,6 +530,7 @@ func (o *TemplateRouterOptions) Complete() error {
 	o.HTTPHeaderNameCaseAdjustments = httpHeaderNameCaseAdjustments
 
 	o.EnableQAT = resolveQAT(o.EnableQAT, fipsEnabled)
+	o.TLSCurves = resolveTLSCurves(o.TLSCurves, fipsEnabled)
 
 	return o.RouterSelection.Complete()
 }
@@ -578,6 +581,53 @@ func resolveQAT(requested bool, isFIPSEnabled func() (bool, error)) bool {
 	}
 	log.Info("QAT offload is enabled")
 	return true
+}
+
+var (
+	// defaultTLSCurves is the list of TLS key exchange groups that HAProxy
+	// uses if ROUTER_CURVES is not set and FIPS mode is disabled.  It
+	// matches the ingress operator's default: the X25519 ML-KEM hybrid,
+	// P-384, and P-521.  Classical X25519 and P-256 are deliberately
+	// excluded; 256-bit curves are only offered as part of a hybrid.
+	defaultTLSCurves = strings.Join([]string{
+		string(configv1.TLSGroupX25519MLKEM768),
+		string(configv1.TLSGroupSecP384r1),
+		string(configv1.TLSGroupSecP521r1),
+	}, ":")
+	// defaultFIPSTLSCurves is the list of TLS key exchange groups that
+	// HAProxy uses if ROUTER_CURVES is not set and FIPS mode is enabled or
+	// cannot be determined.  OpenSSL refuses X25519 in FIPS mode, and HAProxy
+	// fails to start if any group in the list is refused, so this list
+	// replaces the X25519 hybrid with the NIST-curve hybrids.  It matches
+	// the ingress operator's FIPS list.
+	defaultFIPSTLSCurves = strings.Join([]string{
+		string(configv1.TLSGroupSecP256r1MLKEM768),
+		string(configv1.TLSGroupSecP384r1MLKEM1024),
+		string(configv1.TLSGroupSecP384r1),
+		string(configv1.TLSGroupSecP521r1),
+	}, ":")
+)
+
+// resolveTLSCurves returns the TLS key exchange groups for HAProxy, given the
+// requested list and a function that reports whether FIPS mode is enabled.
+// A non-empty requested list is returned as is.  Otherwise, the result is
+// defaultTLSCurves if FIPS mode is known to be disabled, or
+// defaultFIPSTLSCurves if FIPS mode is enabled or cannot be determined.
+func resolveTLSCurves(requested string, isFIPSEnabled func() (bool, error)) string {
+	if len(requested) != 0 {
+		return requested
+	}
+	fips, err := isFIPSEnabled()
+	if err != nil {
+		log.Error(err, "using the FIPS default TLS curves: failed to determine whether FIPS mode is enabled", "curves", defaultFIPSTLSCurves)
+		return defaultFIPSTLSCurves
+	}
+	if fips {
+		log.Info("using the FIPS default TLS curves", "curves", defaultFIPSTLSCurves)
+		return defaultFIPSTLSCurves
+	}
+	log.Info("using the default TLS curves", "curves", defaultTLSCurves)
+	return defaultTLSCurves
 }
 
 // supportedMetricsTypes is the set of supported metrics arguments
@@ -863,6 +913,7 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 		HTTPResponseHeaders:           o.HTTPResponseHeaders,
 		HTTPRequestHeaders:            o.HTTPRequestHeaders,
 		EnableQAT:                     o.EnableQAT,
+		TLSCurves:                     o.TLSCurves,
 	}
 
 	svcFetcher := templateplugin.NewListWatchServiceLookup(kc.CoreV1(), o.ResyncInterval, o.Namespace)
