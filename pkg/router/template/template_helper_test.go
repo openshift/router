@@ -3,6 +3,7 @@ package templaterouter
 import (
 	"bytes"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -13,6 +14,11 @@ import (
 	"testing"
 	"text/template"
 
+	haproxyconfparser "github.com/haproxytech/config-parser/v4"
+	haproxyconfparsererrors "github.com/haproxytech/config-parser/v4/errors"
+	haproxyconfparseroptions "github.com/haproxytech/config-parser/v4/options"
+	haproxyconfparseractions "github.com/haproxytech/config-parser/v4/parsers/http/actions"
+	haproxyconfparsertypes "github.com/haproxytech/config-parser/v4/types"
 	routev1 "github.com/openshift/api/route/v1"
 	templateutil "github.com/openshift/router/pkg/router/template/util"
 	"github.com/stretchr/testify/assert"
@@ -318,6 +324,193 @@ func TestHAProxyQATConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHAProxyHSTSHeaderAnnotation verifies that the HSTS route annotation is
+// rendered unchanged when the whole value matches the supported grammar, and
+// that any other value is rejected as a whole: no Strict-Transport-Security
+// header is rendered, and the generated configuration is identical to the
+// configuration for the same routes without the annotation.
+func TestHAProxyHSTSHeaderAnnotation(t *testing.T) {
+	const (
+		hstsAnnotation   = "haproxy.router.openshift.io/hsts_header"
+		cookieAnnotation = "router.openshift.io/cookie_name"
+		hstsHeaderName   = "Strict-Transport-Security"
+		namespace        = "hsts"
+	)
+
+	validValues := []string{
+		"max-age=31536000",
+		"max-age=31536000;includeSubDomains;preload",
+		"includeSubDomains;preload;max-age=31536000",
+		"max-age=99999 ;  includesubdomains;  PREload",
+		`max-age  =  "99999"`,
+	}
+	invalidValues := map[string]string{
+		"empty value":                        "",
+		"only spaces":                        "   ",
+		"missing max-age directive":          "includeSubDomains;preload",
+		"missing max-age value":              "max-age=",
+		"trailing semicolon":                 "max-age=31536000;",
+		"unknown directive after valid ones": "max-age=31536000;includeSubDomains;preload;unknown",
+		"misspelled directive":               "max-age=31536000;includeSubDomain",
+	}
+	hstsTerminations := []routev1.TLSTerminationType{routev1.TLSTerminationEdge, routev1.TLSTerminationReencrypt}
+
+	// route builds the configuration for a route with the given annotations.
+	route := func(name string, termination routev1.TLSTerminationType, annotations map[string]string) ServiceAliasConfig {
+		config := buildServiceAliasConfig(name, namespace, name+".example.com", "", termination, routev1.InsecureEdgeTerminationPolicyNone, false)
+		config.Annotations = annotations
+		return config
+	}
+	// backendName returns the name of the HAProxy backend for a route.
+	backendName := func(config ServiceAliasConfig) string {
+		return templateutil.GenerateBackendNamePrefix(config.TLSTermination) + ":" + config.Namespace + ":" + config.Name
+	}
+	// render renders the HAProxy configuration for the given routes.
+	render := func(t *testing.T, routes ...ServiceAliasConfig) string {
+		t.Helper()
+		state := make(map[ServiceAliasConfigKey]ServiceAliasConfig, len(routes))
+		for _, config := range routes {
+			state[ServiceAliasConfigKey(config.Namespace+":"+config.Name)] = config
+		}
+		return renderHAProxyConfig(t, templateData{
+			BindPorts:    true,
+			State:        state,
+			ServiceUnits: map[ServiceUnitKey]ServiceUnit{},
+		})
+	}
+	// parse parses the generated configuration and verifies that it has a
+	// backend for each of the given routes.
+	parse := func(t *testing.T, rendered string, routes ...ServiceAliasConfig) haproxyconfparser.Parser {
+		t.Helper()
+		parser, err := haproxyconfparser.New(haproxyconfparseroptions.Reader(strings.NewReader(rendered)))
+		require.NoError(t, err, "the generated configuration must parse")
+		backends, err := parser.SectionsGet(haproxyconfparser.Backends)
+		require.NoError(t, err)
+		for _, config := range routes {
+			assert.Contains(t, backends, backendName(config))
+		}
+		return parser
+	}
+	// hstsHeaders returns the values of the Strict-Transport-Security
+	// headers that a backend sets, matching the header by name only.
+	hstsHeaders := func(t *testing.T, parser haproxyconfparser.Parser, backend string) []string {
+		t.Helper()
+		data, err := parser.Get(haproxyconfparser.Backends, backend, "http-response")
+		if errors.Is(err, haproxyconfparsererrors.ErrFetch) {
+			return nil
+		}
+		require.NoError(t, err, "backend %s must exist", backend)
+		var values []string
+		for _, action := range data.([]haproxyconfparsertypes.HTTPAction) {
+			if header, ok := action.(*haproxyconfparseractions.SetHeader); ok && strings.EqualFold(header.Name, hstsHeaderName) {
+				values = append(values, header.Fmt)
+			}
+		}
+		return values
+	}
+	// countHSTS returns how many times the generated configuration mentions
+	// the Strict-Transport-Security header, ignoring case.
+	countHSTS := func(rendered string) int {
+		return strings.Count(strings.ToLower(rendered), strings.ToLower(hstsHeaderName))
+	}
+	// countLines returns how many lines of the generated configuration are
+	// equal to line, ignoring indentation.
+	countLines := func(rendered, line string) int {
+		count := 0
+		for _, l := range strings.Split(rendered, "\n") {
+			if strings.TrimSpace(l) == line {
+				count++
+			}
+		}
+		return count
+	}
+
+	t.Run("valid values are rendered unchanged", func(t *testing.T) {
+		for _, termination := range hstsTerminations {
+			for i, value := range validValues {
+				t.Run(fmt.Sprintf("%s/value-%d", termination, i), func(t *testing.T) {
+					config := route("valid", termination, map[string]string{hstsAnnotation: value})
+					rendered := render(t, config)
+
+					assert.Equal(t, 1, countLines(rendered, "http-response set-header "+hstsHeaderName+" '"+value+"'"))
+					assert.Equal(t, 1, countHSTS(rendered))
+					parser := parse(t, rendered, config)
+					assert.Equal(t, []string{"'" + value + "'"}, hstsHeaders(t, parser, backendName(config)))
+				})
+			}
+		}
+	})
+
+	t.Run("annotation is ignored for passthrough and plain HTTP routes", func(t *testing.T) {
+		for name, termination := range map[string]routev1.TLSTerminationType{
+			"passthrough": routev1.TLSTerminationPassthrough,
+			"plain":       "",
+		} {
+			t.Run(name, func(t *testing.T) {
+				config := route("ignored", termination, map[string]string{hstsAnnotation: validValues[1]})
+				rendered := render(t, config)
+
+				assert.Zero(t, countHSTS(rendered))
+				parse(t, rendered, config)
+			})
+		}
+	})
+
+	t.Run("invalid values are rejected as a whole", func(t *testing.T) {
+		for _, termination := range hstsTerminations {
+			baseline := render(t, route("rejected", termination, nil))
+			for name, value := range invalidValues {
+				t.Run(fmt.Sprintf("%s/%s", termination, name), func(t *testing.T) {
+					config := route("rejected", termination, map[string]string{hstsAnnotation: value})
+					rendered := render(t, config)
+
+					assert.Zero(t, countHSTS(rendered))
+					assert.Equal(t, baseline, rendered, "a rejected value must not change the generated configuration")
+					parser := parse(t, rendered, config)
+					assert.Empty(t, hstsHeaders(t, parser, backendName(config)))
+				})
+			}
+		}
+	})
+
+	t.Run("rejected values do not affect other configuration", func(t *testing.T) {
+		accepted := []ServiceAliasConfig{
+			route("accepted-edge", routev1.TLSTerminationEdge, map[string]string{hstsAnnotation: validValues[0]}),
+			route("accepted-reencrypt", routev1.TLSTerminationReencrypt, map[string]string{hstsAnnotation: validValues[1]}),
+		}
+		others := []ServiceAliasConfig{
+			route("passthrough", routev1.TLSTerminationPassthrough, map[string]string{hstsAnnotation: validValues[1]}),
+			route("plain", "", nil),
+			route("unannotated", routev1.TLSTerminationEdge, nil),
+		}
+		withoutHSTS := route("rejected", routev1.TLSTerminationEdge, map[string]string{cookieAnnotation: "hstscookie"})
+		baselineRoutes := append(append([]ServiceAliasConfig{withoutHSTS}, accepted...), others...)
+		baseline := render(t, baselineRoutes...)
+
+		for name, value := range invalidValues {
+			t.Run(name, func(t *testing.T) {
+				rejected := route("rejected", routev1.TLSTerminationEdge, map[string]string{hstsAnnotation: value, cookieAnnotation: "hstscookie"})
+				routes := append(append([]ServiceAliasConfig{rejected}, accepted...), others...)
+				rendered := render(t, routes...)
+
+				assert.Equal(t, baseline, rendered, "a rejected value must not change the generated configuration")
+				assert.Equal(t, len(accepted), countHSTS(rendered))
+
+				parser := parse(t, rendered, routes...)
+				for _, config := range accepted {
+					assert.Equal(t, []string{"'" + config.Annotations[hstsAnnotation] + "'"}, hstsHeaders(t, parser, backendName(config)))
+				}
+				for _, config := range append([]ServiceAliasConfig{rejected}, others...) {
+					assert.Empty(t, hstsHeaders(t, parser, backendName(config)))
+				}
+				cookie, err := parser.Get(haproxyconfparser.Backends, backendName(rejected), "cookie")
+				require.NoError(t, err)
+				assert.Equal(t, "hstscookie", cookie.(*haproxyconfparsertypes.Cookie).Name)
+			})
+		}
+	})
 }
 
 // renderHAProxyConfig renders the HAProxy configuration template with data.
