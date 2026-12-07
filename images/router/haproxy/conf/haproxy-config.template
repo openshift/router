@@ -139,9 +139,12 @@ global
     {{- end }}
   {{- end }}
 
-  # By default when a ROUTER_CURVES is not defined HAProxy
-  # will use its built-in default supported groups for TLS key exchange.
-  {{- with (env "ROUTER_CURVES") }}
+  {{- /*
+    TLSCurves comes from ROUTER_CURVES or, if that is not set, from the
+    router's default list, which depends on whether FIPS mode is enabled and
+    excludes classical X25519 and P-256.
+  */}}
+  {{- with .TLSCurves }}
   ssl-default-bind-curves {{ . }}
   {{- end }}
 

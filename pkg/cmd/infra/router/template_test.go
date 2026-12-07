@@ -1,13 +1,20 @@
 package router
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/utils/ptr"
 
@@ -169,6 +176,12 @@ func TestTLSGroupsToCurveIDs(t *testing.T) {
 			expectedUnsupport: []string{"invalidCurve"},
 		},
 		{
+			description:       "NIST-curve ML-KEM hybrids",
+			groups:            []configv1.TLSGroup{configv1.TLSGroupSecP256r1MLKEM768, configv1.TLSGroupSecP384r1MLKEM1024},
+			expectedCurves:    []tls.CurveID{tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024},
+			expectedUnsupport: nil,
+		},
+		{
 			description:       "all unsupported curves",
 			groups:            []configv1.TLSGroup{"invalidGroupA", "invalidGroupB"},
 			expectedCurves:    nil,
@@ -251,6 +264,128 @@ func TestParseCurvePreferences(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMetricsCurvePreferences verifies that the metrics server uses the
+// groups from ROUTER_METRICS_TLS_CURVES if it is set, and otherwise a default
+// list without classical X25519 and P-256.
+func TestMetricsCurvePreferences(t *testing.T) {
+	t.Run("unset uses the default list", func(t *testing.T) {
+		actual, err := metricsCurvePreferences("")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		expected := []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.CurveP384, tls.CurveP521}
+		if !cmp.Equal(actual, expected) {
+			t.Errorf("expected %v, got %v", expected, actual)
+		}
+		// The caller gets a copy, so changing it cannot change the default.
+		actual[0] = tls.X25519
+		if defaultMetricsCurvePreferences[0] != tls.X25519MLKEM768 {
+			t.Errorf("modifying the returned list modified the default list")
+		}
+	})
+	t.Run("set uses the given list", func(t *testing.T) {
+		actual, err := metricsCurvePreferences("X25519:secp256r1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		expected := []tls.CurveID{tls.X25519, tls.CurveP256}
+		if !cmp.Equal(actual, expected) {
+			t.Errorf("expected %v, got %v", expected, actual)
+		}
+	})
+	t.Run("invalid value is an error", func(t *testing.T) {
+		if _, err := metricsCurvePreferences("InvalidCurve"); err == nil {
+			t.Fatal("expected an error, got nil")
+		}
+	})
+}
+
+// TestDefaultMetricsCurvePreferencesHandshake verifies, with real TLS
+// handshakes, that a server using defaultMetricsCurvePreferences refuses a
+// client that offers only classical X25519 or P-256, and accepts a client that
+// offers any of the other groups.
+func TestDefaultMetricsCurvePreferencesHandshake(t *testing.T) {
+	cert := newSelfSignedCertificate(t)
+	testCases := []struct {
+		name        string
+		clientCurve tls.CurveID
+		expectOK    bool
+	}{
+		{name: "X25519 is refused", clientCurve: tls.X25519, expectOK: false},
+		{name: "P-256 is refused", clientCurve: tls.CurveP256, expectOK: false},
+		{name: "X25519MLKEM768 is accepted", clientCurve: tls.X25519MLKEM768, expectOK: true},
+		{name: "SecP256r1MLKEM768 is accepted", clientCurve: tls.SecP256r1MLKEM768, expectOK: true},
+		{name: "SecP384r1MLKEM1024 is accepted", clientCurve: tls.SecP384r1MLKEM1024, expectOK: true},
+		{name: "P-384 is accepted", clientCurve: tls.CurveP384, expectOK: true},
+		{name: "P-521 is accepted", clientCurve: tls.CurveP521, expectOK: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			curves, err := metricsCurvePreferences("")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			serverConfig := &tls.Config{
+				Certificates:     []tls.Certificate{cert},
+				CurvePreferences: curves,
+			}
+			clientConfig := &tls.Config{
+				InsecureSkipVerify: true,
+				CurvePreferences:   []tls.CurveID{tc.clientCurve},
+			}
+
+			serverConn, clientConn := net.Pipe()
+			defer serverConn.Close()
+			defer clientConn.Close()
+			server := tls.Server(serverConn, serverConfig)
+			serverErr := make(chan error, 1)
+			go func() {
+				serverErr <- server.Handshake()
+				// Unblock the client if the server fails first.
+				serverConn.Close()
+			}()
+			client := tls.Client(clientConn, clientConfig)
+			clientErr := client.Handshake()
+			clientConn.Close()
+			sErr := <-serverErr
+
+			if !tc.expectOK {
+				if clientErr == nil && sErr == nil {
+					t.Fatalf("expected the handshake to fail, negotiated %v", client.ConnectionState().CurveID)
+				}
+				return
+			}
+			if clientErr != nil || sErr != nil {
+				t.Fatalf("expected the handshake to succeed, got client error %v, server error %v", clientErr, sErr)
+			}
+			if actual := client.ConnectionState().CurveID; actual != tc.clientCurve {
+				t.Errorf("expected group %v, negotiated %v", tc.clientCurve, actual)
+			}
+		})
+	}
+}
+
+// newSelfSignedCertificate returns a self-signed P-384 certificate for tests.
+func newSelfSignedCertificate(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "router-metrics-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{"router-metrics-test"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
 // TestValidate verifies the checks performed by TemplateRouterOptions.Validate.
@@ -505,6 +640,53 @@ func TestResolveQAT(t *testing.T) {
 			isFIPSEnabled := func() (bool, error) { return tc.fips, tc.fipsErr }
 			if actual := resolveQAT(tc.requested, isFIPSEnabled); actual != tc.expected {
 				t.Errorf("expected %v, got %v", tc.expected, actual)
+			}
+		})
+	}
+}
+
+// TestResolveTLSCurves verifies that a requested list of TLS curves is used
+// as is, and that otherwise the default list depends on whether FIPS mode is
+// enabled.
+func TestResolveTLSCurves(t *testing.T) {
+	testCases := []struct {
+		name      string
+		requested string
+		fips      bool
+		fipsErr   error
+		expected  string
+	}{
+		{
+			name:     "not requested, FIPS disabled",
+			expected: "X25519MLKEM768:secp384r1:secp521r1",
+		},
+		{
+			name:     "not requested, FIPS enabled",
+			fips:     true,
+			expected: "SecP256r1MLKEM768:SecP384r1MLKEM1024:secp384r1:secp521r1",
+		},
+		{
+			name:     "not requested, FIPS unknown",
+			fipsErr:  errors.New("permission denied"),
+			expected: "SecP256r1MLKEM768:SecP384r1MLKEM1024:secp384r1:secp521r1",
+		},
+		{
+			name:      "requested, FIPS disabled",
+			requested: "X25519:P-256",
+			expected:  "X25519:P-256",
+		},
+		{
+			name:      "requested, FIPS enabled",
+			requested: "P-256:P-384",
+			fips:      true,
+			expected:  "P-256:P-384",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			isFIPSEnabled := func() (bool, error) { return tc.fips, tc.fipsErr }
+			if actual := resolveTLSCurves(tc.requested, isFIPSEnabled); actual != tc.expected {
+				t.Errorf("expected %q, got %q", tc.expected, actual)
 			}
 		})
 	}

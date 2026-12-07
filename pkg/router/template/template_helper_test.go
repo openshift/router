@@ -320,6 +320,32 @@ func TestHAProxyQATConfig(t *testing.T) {
 	}
 }
 
+// TestHAProxyTLSCurves verifies that ssl-default-bind-curves is added to the
+// global section with the given list of TLS curves, and omitted if the list is
+// empty.
+func TestHAProxyTLSCurves(t *testing.T) {
+	testCases := []struct {
+		name      string
+		tlsCurves string
+	}{
+		{name: "no curves", tlsCurves: ""},
+		{name: "curves", tlsCurves: "X25519MLKEM768:secp384r1:secp521r1"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rendered := renderHAProxyConfig(t, templateData{BindPorts: true, TLSCurves: tc.tlsCurves})
+			global, _, found := strings.Cut(rendered, "\ndefaults\n")
+			require.True(t, found, "missing defaults section")
+			if tc.tlsCurves == "" {
+				assert.NotContains(t, rendered, "ssl-default-bind-curves")
+				return
+			}
+			assert.Equal(t, 1, strings.Count(rendered, "ssl-default-bind-curves"))
+			assert.Contains(t, global, "\n  ssl-default-bind-curves "+tc.tlsCurves+"\n")
+		})
+	}
+}
+
 // renderHAProxyConfig renders the HAProxy configuration template with data.
 func renderHAProxyConfig(t *testing.T, data templateData) string {
 	t.Helper()

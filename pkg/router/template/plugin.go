@@ -72,6 +72,7 @@ type TemplatePluginConfig struct {
 	HTTPResponseHeaders           []HTTPHeader
 	HTTPRequestHeaders            []HTTPHeader
 	EnableQAT                     bool
+	TLSCurves                     string
 }
 
 // RouterInterface controls the interaction of the plugin with the underlying router implementation
@@ -177,6 +178,7 @@ func NewTemplatePlugin(cfg TemplatePluginConfig, lookupSvc ServiceLookup) (*Temp
 		httpResponseHeaders:           cfg.HTTPResponseHeaders,
 		httpRequestHeaders:            cfg.HTTPRequestHeaders,
 		enableQAT:                     cfg.EnableQAT,
+		tlsCurves:                     cfg.TLSCurves,
 	}
 	router, err := newTemplateRouter(templateRouterCfg)
 	if err != nil {
