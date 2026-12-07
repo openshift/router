@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1002,15 +1003,38 @@ func makeTLSConfig(reloadPeriod time.Duration) (*tls.Config, error) {
 	if versionName := env("ROUTER_METRICS_TLS_MIN_VERSION", ""); len(versionName) > 0 {
 		secureTLSConfig.MinVersion = crypto.TLSVersionOrDie(versionName)
 	}
-	if curvesStr := env("ROUTER_METRICS_TLS_CURVES", ""); len(curvesStr) > 0 {
-		curvePrefs, err := parseCurvePreferences(curvesStr)
-		if err != nil {
-			return nil, err
-		}
-		secureTLSConfig.CurvePreferences = curvePrefs
+	curvePrefs, err := metricsCurvePreferences(env("ROUTER_METRICS_TLS_CURVES", ""))
+	if err != nil {
+		return nil, err
 	}
+	secureTLSConfig.CurvePreferences = curvePrefs
 
 	return secureTLSConfig, nil
+}
+
+// defaultMetricsCurvePreferences is the list of TLS key exchange groups that
+// the metrics server accepts if ROUTER_METRICS_TLS_CURVES is not set.  It has
+// the ML-KEM hybrids, P-384, and P-521.  It deliberately excludes classical
+// X25519 and P-256, which Go would otherwise accept by default.  In FIPS mode,
+// Go's crypto/tls ignores any group that FIPS does not allow, so the same list
+// is safe in either mode.
+var defaultMetricsCurvePreferences = []tls.CurveID{
+	tls.X25519MLKEM768,
+	tls.SecP256r1MLKEM768,
+	tls.SecP384r1MLKEM1024,
+	tls.CurveP384,
+	tls.CurveP521,
+}
+
+// metricsCurvePreferences returns the TLS key exchange groups for the metrics
+// server, given the value of ROUTER_METRICS_TLS_CURVES.  If the value is
+// empty, it returns defaultMetricsCurvePreferences; otherwise, it returns the
+// groups in the value, or an error if the value cannot be parsed.
+func metricsCurvePreferences(curvesStr string) ([]tls.CurveID, error) {
+	if len(curvesStr) == 0 {
+		return slices.Clone(defaultMetricsCurvePreferences), nil
+	}
+	return parseCurvePreferences(curvesStr)
 }
 
 // parseCurvePreferences parses a string of comma- or colon-separated TLS group names
@@ -1043,11 +1067,13 @@ func parseCurvePreferences(curvesStr string) ([]tls.CurveID, error) {
 // Returns the mapped curve preferences and any group names not supported by this Go version.
 func tlsGroupsToCurveIDs(groups []configv1.TLSGroup) ([]tls.CurveID, []string) {
 	groupMap := map[configv1.TLSGroup]tls.CurveID{
-		configv1.TLSGroupX25519:         tls.X25519,
-		configv1.TLSGroupSecP256r1:      tls.CurveP256,
-		configv1.TLSGroupSecP384r1:      tls.CurveP384,
-		configv1.TLSGroupSecP521r1:      tls.CurveP521,
-		configv1.TLSGroupX25519MLKEM768: tls.X25519MLKEM768,
+		configv1.TLSGroupX25519:             tls.X25519,
+		configv1.TLSGroupSecP256r1:          tls.CurveP256,
+		configv1.TLSGroupSecP384r1:          tls.CurveP384,
+		configv1.TLSGroupSecP521r1:          tls.CurveP521,
+		configv1.TLSGroupX25519MLKEM768:     tls.X25519MLKEM768,
+		configv1.TLSGroupSecP256r1MLKEM768:  tls.SecP256r1MLKEM768,
+		configv1.TLSGroupSecP384r1MLKEM1024: tls.SecP384r1MLKEM1024,
 	}
 	var curves []tls.CurveID
 	var unsupported []string
