@@ -35,6 +35,7 @@ import (
 
 	haproxyconfparser "github.com/haproxytech/config-parser/v4"
 	haproxyconfparseroptions "github.com/haproxytech/config-parser/v4/options"
+	haproxyconfparseractions "github.com/haproxytech/config-parser/v4/parsers/http/actions"
 	haproxyconfparsertypes "github.com/haproxytech/config-parser/v4/types"
 	routercmd "github.com/openshift/router/pkg/cmd/infra/router"
 	"github.com/openshift/router/pkg/router"
@@ -443,7 +444,7 @@ func TestConfigTemplate(t *testing.T) {
 					section:     "backend",
 					sectionName: edgeBackendName(h.namespace, "g"),
 					attribute:   "http-response",
-					value:       `set-header Strict-Transport-Security`,
+					headerName:  "Strict-Transport-Security",
 					notFound:    true,
 				},
 			},
@@ -465,7 +466,7 @@ func TestConfigTemplate(t *testing.T) {
 					section:     "backend",
 					sectionName: edgeBackendName(h.namespace, "h"),
 					attribute:   "http-response",
-					value:       `set-header Strict-Transport-Security 'max-age=99999;includesubdomains;preload;wrongdirective'`,
+					headerName:  "Strict-Transport-Security",
 					notFound:    true,
 				},
 			},
@@ -486,7 +487,7 @@ func TestConfigTemplate(t *testing.T) {
 					section:     "backend",
 					sectionName: edgeBackendName(h.namespace, "i"),
 					attribute:   "http-response",
-					value:       `set-header Strict-Transport-Security 'max-age=99999;includesubdomain'`,
+					headerName:  "Strict-Transport-Security",
 					notFound:    true,
 				},
 			},
@@ -1115,6 +1116,34 @@ func TestWaitForConfig(t *testing.T) {
 	})
 }
 
+// TestMatchConfigHeaderName verifies that mustMatchConfig matches set-header
+// actions by header name, regardless of case and value, so that a notFound
+// expectation fails whenever the header is set.
+func TestMatchConfigHeaderName(t *testing.T) {
+	config := "backend example\n" +
+		"  http-response set-header strict-transport-security 'max-age=1'\n" +
+		"  http-response set-header x-other 'value'\n"
+	parser, err := haproxyconfparser.New(haproxyconfparseroptions.Reader(strings.NewReader(config)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	present := mustMatchConfig{section: "backend", sectionName: "example", attribute: "http-response", headerName: "Strict-Transport-Security"}
+	if err := present.Match(parser); err != nil {
+		t.Errorf("expected the header to be found by name: %v", err)
+	}
+	absent := present
+	absent.notFound = true
+	if err := absent.Match(parser); err == nil {
+		t.Error("expected the notFound expectation to fail when the header is set")
+	}
+	missing := absent
+	missing.headerName = "X-Missing"
+	if err := missing.Match(parser); err != nil {
+		t.Errorf("expected the notFound expectation to pass when the header is not set: %v", err)
+	}
+}
+
 type expectation interface {
 	Apply(h *harness) error
 }
@@ -1302,6 +1331,11 @@ type mustMatchConfig struct {
 	notFound bool
 	// fullMatch indicates whether the expectation is that value matches fully.
 	fullMatch bool
+	// headerName, if set, matches http-request or http-response set-header
+	// actions by header name, ignoring case and the header's value, instead
+	// of matching value.  Combined with notFound, it asserts that the header
+	// is not set at all.
+	headerName string
 }
 
 func (m mustMatchConfig) Match(parser haproxyconfparser.Parser) error {
@@ -1327,6 +1361,16 @@ func matchConfig(m mustMatchConfig, parser haproxyconfparser.Parser) error {
 	contains := false
 	switch data := data.(type) {
 	case []haproxyconfparsertypes.HTTPAction:
+		if m.headerName != "" {
+			// Match set-header actions by header name, regardless of value.
+			for _, a := range data {
+				if h, ok := a.(*haproxyconfparseractions.SetHeader); ok && strings.EqualFold(h.Name, m.headerName) {
+					contains = true
+					break
+				}
+			}
+			break
+		}
 		for _, a := range data {
 			if a.String() == m.value {
 				contains = true
@@ -1423,6 +1467,9 @@ func (m mustMatchConfig) Section() string {
 }
 
 func (m mustMatchConfig) String() string {
+	if m.headerName != "" {
+		return m.attribute + " set-header " + m.headerName
+	}
 	return m.attribute + " " + m.value
 }
 
