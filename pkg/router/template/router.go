@@ -528,7 +528,7 @@ func (r *templateRouter) watchMutualTLSCert() error {
 	}
 	if err := r.watchVolumeMountDir(filepath.Dir(caPath), caReloadFn); err != nil {
 		log.V(0).Error(err, "failed to establish watch on mTLS certificate directory")
-		return nil
+		return err
 	}
 	return nil
 }
