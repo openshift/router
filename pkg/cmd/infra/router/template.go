@@ -629,6 +629,21 @@ func (o *TemplateRouterOptions) logReloadMode() {
 	}
 }
 
+// usesManagedCRLs returns true if the HAProxy configuration can use the CRL
+// file that the router downloads and manages. This mirrors the conditions in
+// haproxy-config.template: ROUTER_MUTUAL_TLS_AUTH is non-empty (any value,
+// including "none"), ROUTER_MUTUAL_TLS_AUTH_CA is non-empty, and
+// ROUTER_MUTUAL_TLS_AUTH_CRL is empty. Otherwise, HAProxy does not use the
+// managed CRL file, so readiness must not wait for the managed CRLs to be
+// downloaded. The template also requires that the client CA bundle specifies
+// CRL distribution points; when it does not, crl.ManageCRLs marks the CRLs as
+// updated immediately, so the readiness check does not delay readiness.
+func usesManagedCRLs() bool {
+	return len(os.Getenv("ROUTER_MUTUAL_TLS_AUTH")) != 0 &&
+		len(os.Getenv("ROUTER_MUTUAL_TLS_AUTH_CA")) != 0 &&
+		len(os.Getenv("ROUTER_MUTUAL_TLS_AUTH_CRL")) == 0
+}
+
 // Run launches a template router using the provided options. It never exits.
 func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 	log.V(0).Info("starting router", "version", version.String())
@@ -718,7 +733,6 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 		if err != nil {
 			return err
 		}
-		checkCRLs := metrics.CRLsUpdated()
 		checkController := metrics.ControllerLive()
 		checkSocket := metrics.AdminSocketAvailable(adminSocketURL)
 		liveChecks := []healthz.HealthChecker{checkController}
@@ -765,6 +779,10 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 		if err != nil {
 			return err
 		}
+		readyChecks := []healthz.HealthChecker{checkBackend, checkSync, metrics.ProcessRunning(stopCh)}
+		if usesManagedCRLs() {
+			readyChecks = append(readyChecks, metrics.CRLsUpdated())
+		}
 		l := metrics.Listener{
 			Addr:          o.ListenAddr,
 			Username:      statsUsername,
@@ -778,7 +796,7 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 				Name:            o.RouterName,
 			},
 			LiveChecks:  liveChecks,
-			ReadyChecks: []healthz.HealthChecker{checkBackend, checkSync, metrics.ProcessRunning(stopCh), checkCRLs},
+			ReadyChecks: readyChecks,
 		}
 
 		if tlsConfig, err := makeTLSConfig(30 * time.Second); err != nil {
