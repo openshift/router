@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	logf "github.com/openshift/router/log"
@@ -66,6 +67,15 @@ var (
 	CRLFilename = filepath.Join(mtlsLatestSymlink, crlBasename)
 	// CABundleFilename is the fully qualified path to the currently in use CA bundle.
 	CABundleFilename = filepath.Join(mtlsLatestSymlink, caBundleBasename)
+	// crlsUpdated is false until the initial CRL processing has completed (all CRLs that the client CA bundle requires
+	// have been downloaded and written to the CRL file, or no CRLs are required because the bundle has no CRL
+	// distribution points or no client CA is configured), and then remains true. It does not indicate whether HAProxy
+	// has reloaded with the new CRL file. It is never reset to false, because only the initial CRL processing needs to
+	// gate router readiness.
+	// You must take crlsMutex before using crlsUpdated.
+	crlsUpdated = false
+	// crlsMutex protects crlsUpdated.
+	crlsMutex = sync.Mutex{}
 )
 
 // authorityKeyIdentifier is a certificate's authority key identifier.
@@ -133,7 +143,9 @@ func CABundleHasCRLs(caBundleFilename string) (bool, error) {
 // up-to-date. It will automatically refresh expired CRLs and download missing CRLs when it receives a message on
 // caUpdateChannel (indicating the CA bundle has been updated), or when any existing CRL expires. Whenever either the CA
 // bundle or the CRL file has changed, updateCallback is called, with a boolean indicating whether crl-file needs to be
-// specified in the HAProxy config.
+// specified in the HAProxy config. The goroutine calls SetCRLsUpdated after the CA bundle has been parsed and found
+// to require no CRLs, and after each successful CRL file update, so that GetCRLsUpdated reports when the initial CRL
+// processing has completed.
 func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, updateCallback func(bool)) {
 	go func() {
 		caUpdated := false
@@ -142,6 +154,8 @@ func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, update
 		if err != nil {
 			log.Error(err, "failed to parse CA bundle", "CA bundle filename", caBundleFilename)
 			nextUpdate = time.Now().Add(errorBackoffTime)
+		} else if !shouldHaveCRLs {
+			SetCRLsUpdated()
 		}
 		for {
 			updated := false
@@ -173,8 +187,9 @@ func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, update
 				nextUpdate = time.Now().Add(errorBackoffTime)
 				continue
 			}
-			// After successfully updating the CRL file, reset caUpdated
+			// After successfully updating the CRL file, reset caUpdated and mark CRLs as updated
 			caUpdated = false
+			SetCRLsUpdated()
 			if updated {
 				updateCallback(shouldHaveCRLs)
 			}
@@ -503,4 +518,22 @@ func makeStagingDirectory() (string, error) {
 		return "", err
 	}
 	return stagingDirName, nil
+}
+
+// GetCRLsUpdated returns true once the initial CRL processing has completed, meaning that all CRLs that the client CA
+// bundle requires have been downloaded and written to the CRL file, or that no CRLs are required. After it returns
+// true, it always returns true.
+func GetCRLsUpdated() bool {
+	crlsMutex.Lock()
+	defer crlsMutex.Unlock()
+	return crlsUpdated
+}
+
+// SetCRLsUpdated marks the initial CRL processing as complete. The state is one-way: there is intentionally no way to
+// reset it, because only the initial CRL processing needs to gate router readiness. Calling SetCRLsUpdated more than
+// once has no further effect.
+func SetCRLsUpdated() {
+	crlsMutex.Lock()
+	defer crlsMutex.Unlock()
+	crlsUpdated = true
 }

@@ -11,6 +11,7 @@ import (
 
 	"k8s.io/apiserver/pkg/server/healthz"
 
+	"github.com/openshift/router/pkg/router/crl"
 	"github.com/openshift/router/pkg/router/metrics/probehttp"
 	templateplugin "github.com/openshift/router/pkg/router/template"
 )
@@ -72,6 +73,23 @@ func ControllerLive() healthz.HealthChecker {
 		return nil
 	})
 
+}
+
+// CRLsUpdated returns a healthz check that fails until the initial processing of the CRLs that the client CA bundle
+// requires has completed, so that the router does not report ready before those CRLs are available.
+func CRLsUpdated() healthz.HealthChecker {
+	return crlsUpdatedCheck(crl.GetCRLsUpdated)
+}
+
+// crlsUpdatedCheck returns the "crls-updated" healthz check, which calls crlsUpdated to determine whether the initial
+// CRL processing has completed.
+func crlsUpdatedCheck(crlsUpdated func() bool) healthz.HealthChecker {
+	return healthz.NamedCheck("crls-updated", func(r *http.Request) error {
+		if !crlsUpdated() {
+			return fmt.Errorf("missing CRLs")
+		}
+		return nil
+	})
 }
 
 // ProxyProtocolHTTPBackendAvailable returns a healthz check that verifies a backend supporting
