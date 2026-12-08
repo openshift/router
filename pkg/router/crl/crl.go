@@ -32,8 +32,6 @@ const (
 	crlFallbackTime = 5 * time.Minute
 	// errorBackoffTime is how long to wait before retrying if a generic error happens during CRL refresh.
 	errorBackoffTime = 5 * time.Minute
-	// mtlsBaseDirectory is the directory where all crl temp directories and symlinks will live.
-	mtlsBaseDirectory = "/var/lib/haproxy/mtls"
 	// crlBasename is the name of the crl file
 	crlBasename = "crls.pem"
 	// caBundleBasename is the name of the CA bundle file copied from the CA bundle configmap.
@@ -58,6 +56,9 @@ DPfV3SE277EvsrsGFYIsxWgXskITjzb9no9fnodd/jG46tw=
 )
 
 var (
+	// mtlsBaseDirectory is the directory where all crl temp directories and symlinks will live.  It is a variable
+	// rather than a constant only so that unit tests can use a temporary directory; it must not be changed otherwise.
+	mtlsBaseDirectory = "/var/lib/haproxy/mtls"
 	// mtlsLatestSymlink is the fully qualified path to the symlink used in the template.
 	mtlsLatestSymlink = filepath.Join(mtlsBaseDirectory, "latest")
 	// mtlsNextSymlink is the fully qualified path to the staging symlink, used to atomically replace the existing
@@ -199,6 +200,10 @@ func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, update
 // updateCRLFile creates a new staging directory, updates CRLs, and updates mtlsLatestSymlink to point to the new
 // staging directory. Returns the next update time and a boolean for if anything changed. Returns an error if there was
 // an issue during the update.
+//
+// existingCRLs is updated only after the new CRL file has been committed (or when nothing changed), so that after a
+// failed write or commit, the next call writes and commits the new CRLs again instead of reporting that nothing
+// changed.
 func updateCRLFile(caBundleFilename string, caUpdated bool) (time.Time, bool, error) {
 	stagingDirectory, err := makeStagingDirectory()
 	if err != nil {
@@ -210,20 +215,21 @@ func updateCRLFile(caBundleFilename string, caUpdated bool) (time.Time, bool, er
 
 	stagingCRLFilename := filepath.Join(stagingDirectory, crlBasename)
 
-	nextUpdate, crlsUpdated, err := writeCRLFile(caBundleFilename, CRLFilename, stagingCRLFilename)
+	crls, nextUpdate, crlsUpdated, err := writeCRLFile(caBundleFilename, CRLFilename, stagingCRLFilename)
 	if err != nil {
 		log.Error(err, "failed to update CRLs")
 		return time.Time{}, false, err
 	}
 
-	if caUpdated || crlsUpdated {
+	updated := caUpdated || crlsUpdated
+	if updated {
 		if err := commitCACRLUpdate(stagingDirectory, caBundleFilename, crlsUpdated); err != nil {
 			log.Error(err, "failed to commit CRL update")
 			return time.Time{}, false, err
 		}
-		return nextUpdate, true, nil
 	}
-	return nextUpdate, false, nil
+	existingCRLs = crls
+	return nextUpdate, updated, nil
 }
 
 // commitCACRLUpdate makes sure stagingDirectory contains up-to-date versions of both the CA bundle and the CRL file,
@@ -271,57 +277,64 @@ func commitCACRLUpdate(stagingDirectory, caBundleFilename string, stagingCRLUpda
 	return nil
 }
 
+// existingCRLs holds the CRLs from the most recent successful updateCRLFile call, keyed by subject key ID, which are
+// the CRLs that the CRL file in use is expected to contain.  updateCRLFile updates it only after committing the new
+// CRL file (or determining that nothing changed), never after a failed write or commit.
 var existingCRLs map[string]*pkix.CertificateList
 
 // writeCRLFile reads the CA bundle at caBundleFilename, and makes sure all CRLs specified in the CA bundle are written
-// into the crl file at newCRLFilename. If any of the specified CRLs are in existingCRLFilename and have not expired,
+// into the crl file at newCRLFilename. If any of the specified CRLs are in existingCRLs and have not expired,
 // writeCRLFile will prefer to use those over downloading them again from their distribution points.
 //
-// Returns the time of the next CRL expiration (zero if no CRLs are in use), and whether or not the CRL file was
-// updated. Returns an error if parsing data, encoding data, or a file operation fails.
-func writeCRLFile(caBundleFilename, existingCRLFilename, newCRLFilename string) (time.Time, bool, error) {
+// writeCRLFile does not update existingCRLs.  Instead, it returns the CRLs that it wrote (or would have written) to
+// newCRLFilename, and the caller must store them in existingCRLs only once newCRLFilename is in use.
+//
+// Returns the CRLs specified in the CA bundle, the time of the next CRL expiration (zero if no CRLs are in use), and
+// whether or not the CRL file was updated. Returns an error if parsing data, encoding data, or a file operation fails.
+func writeCRLFile(caBundleFilename, existingCRLFilename, newCRLFilename string) (map[string]*pkix.CertificateList, time.Time, bool, error) {
 	clientCAData, err := os.ReadFile(caBundleFilename)
 	if err != nil {
-		return time.Time{}, false, err
+		return nil, time.Time{}, false, err
 	}
 
 	crls, nextCRLUpdate, updated, err := downloadMissingCRLs(existingCRLs, clientCAData)
 	if err != nil {
-		return time.Time{}, false, err
+		return nil, time.Time{}, false, err
 	}
-
-	existingCRLs = crls
 
 	if len(crls) == 0 {
 		// If there are no CRLs, still write out dummyCRL as a placeholder.
-		return time.Time{}, updated, os.WriteFile(newCRLFilename, []byte(dummyCRL), crlFilePermissions)
+		if err := os.WriteFile(newCRLFilename, []byte(dummyCRL), crlFilePermissions); err != nil {
+			return nil, time.Time{}, false, err
+		}
+		return crls, time.Time{}, updated, nil
 	}
 
 	// If any CRLs changed, encode the CRLs and write to newCRLFilename.
 	if !updated {
-		return nextCRLUpdate, updated, nil
+		return crls, nextCRLUpdate, updated, nil
 	}
 
 	buf := &bytes.Buffer{}
 	for subjectKeyId, crl := range crls {
 		asn1Data, err := asn1.Marshal(*crl)
 		if err != nil {
-			return time.Time{}, false, fmt.Errorf("failed to encode ASN.1 for CRL for certificate key %s: %w", subjectKeyId, err)
+			return nil, time.Time{}, false, fmt.Errorf("failed to encode ASN.1 for CRL for certificate key %s: %w", subjectKeyId, err)
 		}
 		block := &pem.Block{
 			Type:  "X509 CRL",
 			Bytes: asn1Data,
 		}
 		if err := pem.Encode(buf, block); err != nil {
-			return time.Time{}, false, fmt.Errorf("failed to encode PEM for CRL for certificate key %s: %w", subjectKeyId, err)
+			return nil, time.Time{}, false, fmt.Errorf("failed to encode PEM for CRL for certificate key %s: %w", subjectKeyId, err)
 		}
 	}
 
 	if err := os.WriteFile(newCRLFilename, buf.Bytes(), crlFilePermissions); err != nil {
-		return time.Time{}, false, err
+		return nil, time.Time{}, false, err
 	}
 
-	return nextCRLUpdate, updated, nil
+	return crls, nextCRLUpdate, updated, nil
 }
 
 // downloadMissingCRLs parses the certificates in the CA bundle, clientCAData, and returns a map of all CRLs that were
