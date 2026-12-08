@@ -39,16 +39,14 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		baseDomain := util.GetBaseDomain(oc)
 		ns := oc.Namespace()
 		ingctrl.Domain = ingctrl.Name + "." + baseDomain
+		ingctrl.Create(oc)
 		g.DeferCleanup(func() {
 			o.Expect(ingctrl.Delete(oc)).To(o.Succeed(), "failed to delete DCM ingresscontroller %s", ingctrl.Name)
 		})
-		ingctrl.Create(oc)
-		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
+		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		compat_otp.By("1.1 Patch ingresscontroller with unsupportedConfigOverrides option")
-		ingctrlResource := "ingresscontrollers/" + ingctrl.Name
-		util.PatchResourceAsAdmin(oc, ingctrl.Namespace, ingctrlResource, "{\"spec\":{\"unsupportedConfigOverrides\":{\"dynamicConfigManager\":\"true\", \"maxDynamicServers\":\"1\"}}}")
-		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "2")
+		util.EnableDynamicConfigManager(oc, ingctrl)
 		podname := util.GetOneNewRouterPodFromRollingUpdate(oc, ingctrl.Name)
 
 		compat_otp.By("2. Create an unsecure service and its backend pod")
@@ -93,16 +91,14 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("1.0: Create a custom ingresscontroller")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
 		routehost := "unsecure77892" + "." + ingctrl.Domain
+		ingctrl.Create(oc)
 		g.DeferCleanup(func() {
 			o.Expect(ingctrl.Delete(oc)).To(o.Succeed(), "failed to delete DCM ingresscontroller %s", ingctrl.Name)
 		})
-		ingctrl.Create(oc)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		compat_otp.By("1.1 Patch ingresscontroller with unsupportedConfigOverrides option")
-		ingctrlResource := "ingresscontrollers/" + ingctrl.Name
-		util.PatchResourceAsAdmin(oc, ingctrl.Namespace, ingctrlResource, "{\"spec\":{\"unsupportedConfigOverrides\":{\"dynamicConfigManager\":\"true\", \"maxDynamicServers\":\"1\"}}}")
-		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "2")
+		util.EnableDynamicConfigManager(oc, ingctrl)
 
 		compat_otp.By("2.0 Create a deployment, a HTTP route and a client pod")
 		ns := oc.Namespace()
@@ -283,13 +279,13 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		util.OpenSSLSignCSR(san, usrCsr, caCrt, caKey, usrCrt)
 
 		compat_otp.By("3.0: create a cm with date ca certification, then create the custom ingresscontroller")
-		g.DeferCleanup(util.DeleteConfigMap, oc, "openshift-config", cmName)
 		util.CreateConfigMapFromFile(oc, "openshift-config", cmName, "ca-bundle.pem="+caCrt)
+		g.DeferCleanup(util.DeleteConfigMap, oc, "openshift-config", cmName)
 
+		ingctrl.Create(oc)
 		g.DeferCleanup(func() {
 			o.Expect(ingctrl.Delete(oc)).To(o.Succeed(), "failed to delete DCM ingresscontroller %s", ingctrl.Name)
 		})
-		ingctrl.Create(oc)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		compat_otp.By("4.0: enable http2 on the custom ingresscontroller by the annotation if env ROUTER_DISABLE_HTTP2 is true")
@@ -297,7 +293,7 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		envValue := util.GetByJsonPath(oc, "openshift-ingress", "deployment/router-"+ingctrl.Name, jsonPath)
 		if envValue == "true" {
 			util.SetAnnotationAsAdmin(oc, ingctrl.Namespace, "ingresscontroller/"+ingctrl.Name, `ingress.operator.openshift.io/default-enable-http2=true`)
-			util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "2")
+			util.WaitForOutputEquals(oc, "openshift-ingress", "deployment/router-"+ingctrl.Name, jsonPath, "false")
 		}
 
 		util.EnableDynamicConfigManager(oc, ingctrl)
@@ -313,9 +309,10 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		err = oc.AsAdmin().WithoutNamespace().Run("exec").Args("-n", ns, clientPodName, "--", "mkdir", "-p", podDirname).Execute()
 		o.Expect(err).NotTo(o.HaveOccurred(), "failed to prepare %s in the client pod", podDirname)
 		// Copy only the client certificate, its key and the CA certificate; the
-		// CA signing key must not be placed in the workload pod.
+		// CA signing key must not be placed in the workload pod. CopyToPod bounds
+		// each stream so a stalled copy cannot block the spec indefinitely.
 		for _, f := range []string{caCrt, usrCrt, usrKey} {
-			err = oc.AsAdmin().WithoutNamespace().Run("cp").Args("-n", ns, f, ns+"/"+clientPodName+":"+podDirname+"/"+filepath.Base(f)).Execute()
+			err = util.CopyToPod(oc, ns, f, ns+"/"+clientPodName+":"+podDirname+"/"+filepath.Base(f))
 			o.Expect(err).NotTo(o.HaveOccurred(), "OCP-77906: 5.0 Create a deployment and a client pod")
 		}
 
@@ -362,16 +359,14 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("1.0: Create a custom ingresscontroller")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
 		routehost := "edge77973" + "." + ingctrl.Domain
+		ingctrl.Create(oc)
 		g.DeferCleanup(func() {
 			o.Expect(ingctrl.Delete(oc)).To(o.Succeed(), "failed to delete DCM ingresscontroller %s", ingctrl.Name)
 		})
-		ingctrl.Create(oc)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		compat_otp.By("1.1 Patch ingresscontroller with unsupportedConfigOverrides option")
-		ingctrlResource := "ingresscontrollers/" + ingctrl.Name
-		util.PatchResourceAsAdmin(oc, ingctrl.Namespace, ingctrlResource, "{\"spec\":{\"unsupportedConfigOverrides\":{\"dynamicConfigManager\":\"true\", \"maxDynamicServers\":\"1\"}}}")
-		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "2")
+		util.EnableDynamicConfigManager(oc, ingctrl)
 
 		compat_otp.By("2.0 Create a deployment, an edge route and a client pod")
 		ns := oc.Namespace()
@@ -500,16 +495,14 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("1.0: Create a custom ingresscontroller")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
 		routehost := "passth77974" + "." + ingctrl.Domain
+		ingctrl.Create(oc)
 		g.DeferCleanup(func() {
 			o.Expect(ingctrl.Delete(oc)).To(o.Succeed(), "failed to delete DCM ingresscontroller %s", ingctrl.Name)
 		})
-		ingctrl.Create(oc)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		compat_otp.By("1.1 Patch ingresscontroller with unsupportedConfigOverrides option")
-		ingctrlResource := "ingresscontrollers/" + ingctrl.Name
-		util.PatchResourceAsAdmin(oc, ingctrl.Namespace, ingctrlResource, "{\"spec\":{\"unsupportedConfigOverrides\":{\"dynamicConfigManager\":\"true\", \"maxDynamicServers\":\"1\"}}}")
-		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "2")
+		util.EnableDynamicConfigManager(oc, ingctrl)
 
 		compat_otp.By("2.0 Create a deployment, a passthrough route and a client pod")
 		ns := oc.Namespace()
@@ -639,16 +632,14 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("1.0: Create a custom ingresscontroller")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
 		routehost := "reen77975" + "." + ingctrl.Domain
+		ingctrl.Create(oc)
 		g.DeferCleanup(func() {
 			o.Expect(ingctrl.Delete(oc)).To(o.Succeed(), "failed to delete DCM ingresscontroller %s", ingctrl.Name)
 		})
-		ingctrl.Create(oc)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		compat_otp.By("1.1 Patch ingresscontroller with unsupportedConfigOverrides option")
-		ingctrlResource := "ingresscontrollers/" + ingctrl.Name
-		util.PatchResourceAsAdmin(oc, ingctrl.Namespace, ingctrlResource, "{\"spec\":{\"unsupportedConfigOverrides\":{\"dynamicConfigManager\":\"true\", \"maxDynamicServers\":\"1\"}}}")
-		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "2")
+		util.EnableDynamicConfigManager(oc, ingctrl)
 
 		compat_otp.By("2.0 Create a deployment, a reencrypt route and a client pod")
 		ns := oc.Namespace()
@@ -779,10 +770,10 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
 		httpRoutehost := "unsecure78239" + "." + ingctrl.Domain
 		reenRoutehost := "reen78239" + "." + ingctrl.Domain
+		ingctrl.Create(oc)
 		g.DeferCleanup(func() {
 			o.Expect(ingctrl.Delete(oc)).To(o.Succeed(), "failed to delete DCM ingresscontroller %s", ingctrl.Name)
 		})
-		ingctrl.Create(oc)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		util.EnableDynamicConfigManager(oc, ingctrl)
@@ -804,20 +795,34 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		util.SetAnnotation(oc, ns, "route/unsecure78239", "haproxy.router.openshift.io/balance=roundrobin")
 		util.SetAnnotation(oc, ns, "route/reen78239", "haproxy.router.openshift.io/balance=roundrobin")
 
-		compat_otp.By("5.0 Scale up the deployment with the desired replicas strconv.Itoa(desiredReplicas)")
+		compat_otp.By("5.0 Record the rendered servers before scaling the deployment up")
+		routerpod := util.GetOneNewRouterPodFromRollingUpdate(oc, ingctrl.Name)
+		httpBackend := "be_http:" + ns + ":unsecure78239"
+		reenBackend := "be_secure:" + ns + ":reen78239"
+		util.CheckDcmBackendConfig(oc, routerpod, httpBackend)
+		util.CheckDcmBackendConfig(oc, routerpod, reenBackend)
+		// DCM adds the servers for the new pods at runtime, so they must not be
+		// part of the configuration rendered for the single initial replica.
+		httpRendered := util.RenderedHaproxyServerNames(oc, routerpod, httpBackend)
+		reenRendered := util.RenderedHaproxyServerNames(oc, routerpod, reenBackend)
+
+		compat_otp.By("6.0 Scale up the deployment with the desired replicas strconv.Itoa(desiredReplicas)")
 		podList := util.ScaleDeploy(oc, ns, srvdmInfo, desiredReplicas)
 		util.WaitForOutputEquals(oc, ns, "deployment/"+srvdmInfo, "{.status.availableReplicas}", strconv.Itoa(desiredReplicas))
 
-		compat_otp.By("6.0 Keep curing the http route, make sure all backend endpoints are hit")
-		routerpod := util.GetOneNewRouterPodFromRollingUpdate(oc, ingctrl.Name)
+		compat_otp.By("7.0 Keep curing the http route, make sure all backend endpoints are hit")
 		podIP := util.GetPodAddress(oc, routerpod, "openshift-ingress")
 		toDst := util.CurlResolve(httpRoutehost, 80, podIP)
 		curlCmd := []string{"-n", ns, clientPodName, "--", "curl", "http://" + httpRoutehost, "-s", "--resolve", toDst, "--connect-timeout", "10"}
+		util.CheckDcmBackendConfig(oc, routerpod, httpBackend)
+		util.CheckDcmDynamicServerForPods(oc, routerpod, httpBackend, httpRendered, podList)
 		util.CheckDcmServersAccessible(oc, curlCmd, podList, 180, desiredReplicas)
 
-		compat_otp.By("7.0 Keep curing the reencrypt route, make sure all backend endpoints are hit")
+		compat_otp.By("8.0 Keep curing the reencrypt route, make sure all backend endpoints are hit")
 		toDst = util.CurlResolve(reenRoutehost, 443, podIP)
 		curlCmd = []string{"-n", ns, clientPodName, "--", "curl", "https://" + reenRoutehost, "-ks", "--resolve", toDst, "--connect-timeout", "10"}
+		util.CheckDcmBackendConfig(oc, routerpod, reenBackend)
+		util.CheckDcmDynamicServerForPods(oc, routerpod, reenBackend, reenRendered, podList)
 		util.CheckDcmServersAccessible(oc, curlCmd, podList, 180, desiredReplicas)
 	})
 
@@ -849,10 +854,10 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("1.0: Create a custom ingresscontroller")
 		ingctrl.Domain = ingctrl.Name + "." + util.GetBaseDomain(oc)
 		routehost := "unsecure88370" + "." + ingctrl.Domain
+		ingctrl.Create(oc)
 		g.DeferCleanup(func() {
 			o.Expect(ingctrl.Delete(oc)).To(o.Succeed(), "failed to delete DCM ingresscontroller %s", ingctrl.Name)
 		})
-		ingctrl.Create(oc)
 		util.EnsureCustomIngressControllerAvailable(oc, ingctrl.Name)
 
 		util.EnableDynamicConfigManager(oc, ingctrl)

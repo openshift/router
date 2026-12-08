@@ -125,8 +125,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create one custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "-" + util.GetRandomString() + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("Deploy project with pods and service resources")
@@ -189,8 +189,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create one custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "-" + util.GetRandomString() + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("Deploy project with pods and service resources")
@@ -251,8 +251,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create one custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "-" + util.GetRandomString() + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("Deploy project with pods and service resources")
@@ -315,8 +315,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create one custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "-" + util.GetRandomString() + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("Deploy project with pods and service resources")
@@ -381,15 +381,15 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create first custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl1.Domain = ingctrl1.Name + "-" + util.GetRandomString() + "." + baseDomain
-		defer ingctrl1.Delete(oc)
 		ingctrl1.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl1)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl1.Name, "1")
 
 		compat_otp.By("Create second custom ingresscontroller")
 		baseDomain = util.GetBaseDomain(oc)
 		ingctrl2.Domain = ingctrl2.Name + "-" + util.GetRandomString() + "." + baseDomain
-		defer ingctrl2.Delete(oc)
 		ingctrl2.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl2)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl2.Name, "1")
 
 		compat_otp.By("Deploy project with pods and service resources")
@@ -466,8 +466,8 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		compat_otp.By("Create one custom ingresscontroller")
 		baseDomain := util.GetBaseDomain(oc)
 		ingctrl.Domain = ingctrl.Name + "-" + util.GetRandomString() + "." + baseDomain
-		defer ingctrl.Delete(oc)
 		ingctrl.Create(oc)
+		defer util.CleanupIngressController(oc, ingctrl)
 		util.EnsureRouterDeployGenerationIs(oc, ingctrl.Name, "1")
 
 		compat_otp.By("Deploy project 1 with pods and service resources")
