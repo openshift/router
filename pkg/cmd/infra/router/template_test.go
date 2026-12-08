@@ -509,3 +509,40 @@ func TestResolveQAT(t *testing.T) {
 		})
 	}
 }
+
+// TestUsesManagedCRLs verifies that usesManagedCRLs returns true only when the
+// HAProxy configuration uses the CRL file that the router manages.
+func TestUsesManagedCRLs(t *testing.T) {
+	const (
+		caFile  = "/etc/pki/tls/client-ca/ca-bundle.pem"
+		crlFile = "/etc/pki/tls/client-crl/crls.pem"
+	)
+	testCases := []struct {
+		name     string
+		auth     string
+		ca       string
+		crl      string
+		expected bool
+	}{
+		{name: "required verification with managed CRLs", auth: "required", ca: caFile, expected: true},
+		{name: "optional verification with managed CRLs", auth: "optional", ca: caFile, expected: true},
+		// The template specifies the managed CRL file for any non-empty
+		// ROUTER_MUTUAL_TLS_AUTH value, including "none".
+		{name: "verify none with managed CRLs", auth: "none", ca: caFile, expected: true},
+		{name: "explicit CRL file", auth: "required", ca: caFile, crl: crlFile, expected: false},
+		{name: "explicit CRL file without client CA", auth: "required", crl: crlFile, expected: false},
+		{name: "verification without client CA", auth: "required", expected: false},
+		{name: "verification disabled without ROUTER_MUTUAL_TLS_AUTH", ca: caFile, expected: false},
+		{name: "no mutual TLS", expected: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ROUTER_MUTUAL_TLS_AUTH", tc.auth)
+			t.Setenv("ROUTER_MUTUAL_TLS_AUTH_CA", tc.ca)
+			t.Setenv("ROUTER_MUTUAL_TLS_AUTH_CRL", tc.crl)
+			if actual := usesManagedCRLs(); actual != tc.expected {
+				t.Errorf("expected %v, got %v", tc.expected, actual)
+			}
+		})
+	}
+}

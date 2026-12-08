@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	logf "github.com/openshift/router/log"
@@ -31,8 +32,6 @@ const (
 	crlFallbackTime = 5 * time.Minute
 	// errorBackoffTime is how long to wait before retrying if a generic error happens during CRL refresh.
 	errorBackoffTime = 5 * time.Minute
-	// mtlsBaseDirectory is the directory where all crl temp directories and symlinks will live.
-	mtlsBaseDirectory = "/var/lib/haproxy/mtls"
 	// crlBasename is the name of the crl file
 	crlBasename = "crls.pem"
 	// caBundleBasename is the name of the CA bundle file copied from the CA bundle configmap.
@@ -57,6 +56,10 @@ DPfV3SE277EvsrsGFYIsxWgXskITjzb9no9fnodd/jG46tw=
 )
 
 var (
+	// mtlsBaseDirectory is the directory where all crl temp directories and symlinks will live. It is a variable so
+	// that tests can use a temporary directory. The paths below are derived from it when the package is initialized,
+	// so tests that change it must also change them.
+	mtlsBaseDirectory = "/var/lib/haproxy/mtls"
 	// mtlsLatestSymlink is the fully qualified path to the symlink used in the template.
 	mtlsLatestSymlink = filepath.Join(mtlsBaseDirectory, "latest")
 	// mtlsNextSymlink is the fully qualified path to the staging symlink, used to atomically replace the existing
@@ -66,6 +69,18 @@ var (
 	CRLFilename = filepath.Join(mtlsLatestSymlink, crlBasename)
 	// CABundleFilename is the fully qualified path to the currently in use CA bundle.
 	CABundleFilename = filepath.Join(mtlsLatestSymlink, caBundleBasename)
+	// stagingDirectoryTime returns the time used in staging directory names. It is a variable so that tests can create
+	// staging directories with the same timestamp.
+	stagingDirectoryTime = time.Now
+	// crlsUpdated is false until the initial CRL processing has completed (all CRLs that the client CA bundle requires
+	// have been downloaded and written to the CRL file, or no CRLs are required because the bundle has no CRL
+	// distribution points or no client CA is configured), and then remains true. It does not indicate whether HAProxy
+	// has reloaded with the new CRL file. It is never reset to false, because only the initial CRL processing needs to
+	// gate router readiness.
+	// You must take crlsMutex before using crlsUpdated.
+	crlsUpdated = false
+	// crlsMutex protects crlsUpdated.
+	crlsMutex = sync.Mutex{}
 )
 
 // authorityKeyIdentifier is a certificate's authority key identifier.
@@ -133,7 +148,9 @@ func CABundleHasCRLs(caBundleFilename string) (bool, error) {
 // up-to-date. It will automatically refresh expired CRLs and download missing CRLs when it receives a message on
 // caUpdateChannel (indicating the CA bundle has been updated), or when any existing CRL expires. Whenever either the CA
 // bundle or the CRL file has changed, updateCallback is called, with a boolean indicating whether crl-file needs to be
-// specified in the HAProxy config.
+// specified in the HAProxy config. The goroutine calls SetCRLsUpdated after the CA bundle has been parsed and found
+// to require no CRLs, and after each successful CRL file update, so that GetCRLsUpdated reports when the initial CRL
+// processing has completed.
 func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, updateCallback func(bool)) {
 	go func() {
 		caUpdated := false
@@ -142,6 +159,8 @@ func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, update
 		if err != nil {
 			log.Error(err, "failed to parse CA bundle", "CA bundle filename", caBundleFilename)
 			nextUpdate = time.Now().Add(errorBackoffTime)
+		} else if !shouldHaveCRLs {
+			SetCRLsUpdated()
 		}
 		for {
 			updated := false
@@ -173,8 +192,9 @@ func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, update
 				nextUpdate = time.Now().Add(errorBackoffTime)
 				continue
 			}
-			// After successfully updating the CRL file, reset caUpdated
+			// After successfully updating the CRL file, reset caUpdated and mark CRLs as updated
 			caUpdated = false
+			SetCRLsUpdated()
 			if updated {
 				updateCallback(shouldHaveCRLs)
 			}
@@ -196,7 +216,7 @@ func updateCRLFile(caBundleFilename string, caUpdated bool) (time.Time, bool, er
 
 	stagingCRLFilename := filepath.Join(stagingDirectory, crlBasename)
 
-	nextUpdate, crlsUpdated, err := writeCRLFile(caBundleFilename, CRLFilename, stagingCRLFilename)
+	crls, nextUpdate, crlsUpdated, err := writeCRLFile(caBundleFilename, CRLFilename, stagingCRLFilename)
 	if err != nil {
 		log.Error(err, "failed to update CRLs")
 		return time.Time{}, false, err
@@ -207,9 +227,12 @@ func updateCRLFile(caBundleFilename string, caUpdated bool) (time.Time, bool, er
 			log.Error(err, "failed to commit CRL update")
 			return time.Time{}, false, err
 		}
-		return nextUpdate, true, nil
 	}
-	return nextUpdate, false, nil
+	// Cache the CRLs only after they have been installed or found to be up to date, so that if writing or committing
+	// them fails, the next attempt downloads, writes, and commits them again instead of finding them in the cache and
+	// skipping the update.
+	existingCRLs = crls
+	return nextUpdate, caUpdated || crlsUpdated, nil
 }
 
 // commitCACRLUpdate makes sure stagingDirectory contains up-to-date versions of both the CA bundle and the CRL file,
@@ -257,57 +280,62 @@ func commitCACRLUpdate(stagingDirectory, caBundleFilename string, stagingCRLUpda
 	return nil
 }
 
+// existingCRLs caches the CRLs in the currently installed CRL file, keyed by the hex-encoded subject key ID of the
+// certificate that each CRL is for. updateCRLFile updates it only after the CRL file has been installed or found to be
+// up to date.
 var existingCRLs map[string]*pkix.CertificateList
 
 // writeCRLFile reads the CA bundle at caBundleFilename, and makes sure all CRLs specified in the CA bundle are written
-// into the crl file at newCRLFilename. If any of the specified CRLs are in existingCRLFilename and have not expired,
-// writeCRLFile will prefer to use those over downloading them again from their distribution points.
+// into the crl file at newCRLFilename. If any of the specified CRLs are in existingCRLs and have not expired,
+// writeCRLFile will prefer to use those over downloading them again from their distribution points. writeCRLFile does
+// not update existingCRLs; the caller must do so after the CRL file has been installed or found to be up to date.
 //
-// Returns the time of the next CRL expiration (zero if no CRLs are in use), and whether or not the CRL file was
-// updated. Returns an error if parsing data, encoding data, or a file operation fails.
-func writeCRLFile(caBundleFilename, existingCRLFilename, newCRLFilename string) (time.Time, bool, error) {
+// Returns the CRLs that the CA bundle requires, the time of the next CRL expiration (zero if no CRLs are in use), and
+// whether or not the CRL file was updated. Returns an error if parsing data, encoding data, or a file operation fails.
+func writeCRLFile(caBundleFilename, existingCRLFilename, newCRLFilename string) (map[string]*pkix.CertificateList, time.Time, bool, error) {
 	clientCAData, err := os.ReadFile(caBundleFilename)
 	if err != nil {
-		return time.Time{}, false, err
+		return nil, time.Time{}, false, err
 	}
 
 	crls, nextCRLUpdate, updated, err := downloadMissingCRLs(existingCRLs, clientCAData)
 	if err != nil {
-		return time.Time{}, false, err
+		return nil, time.Time{}, false, err
 	}
-
-	existingCRLs = crls
 
 	if len(crls) == 0 {
 		// If there are no CRLs, still write out dummyCRL as a placeholder.
-		return time.Time{}, updated, os.WriteFile(newCRLFilename, []byte(dummyCRL), crlFilePermissions)
+		if err := os.WriteFile(newCRLFilename, []byte(dummyCRL), crlFilePermissions); err != nil {
+			return nil, time.Time{}, false, err
+		}
+		return crls, time.Time{}, updated, nil
 	}
 
 	// If any CRLs changed, encode the CRLs and write to newCRLFilename.
 	if !updated {
-		return nextCRLUpdate, updated, nil
+		return crls, nextCRLUpdate, updated, nil
 	}
 
 	buf := &bytes.Buffer{}
 	for subjectKeyId, crl := range crls {
 		asn1Data, err := asn1.Marshal(*crl)
 		if err != nil {
-			return time.Time{}, false, fmt.Errorf("failed to encode ASN.1 for CRL for certificate key %s: %w", subjectKeyId, err)
+			return nil, time.Time{}, false, fmt.Errorf("failed to encode ASN.1 for CRL for certificate key %s: %w", subjectKeyId, err)
 		}
 		block := &pem.Block{
 			Type:  "X509 CRL",
 			Bytes: asn1Data,
 		}
 		if err := pem.Encode(buf, block); err != nil {
-			return time.Time{}, false, fmt.Errorf("failed to encode PEM for CRL for certificate key %s: %w", subjectKeyId, err)
+			return nil, time.Time{}, false, fmt.Errorf("failed to encode PEM for CRL for certificate key %s: %w", subjectKeyId, err)
 		}
 	}
 
 	if err := os.WriteFile(newCRLFilename, buf.Bytes(), crlFilePermissions); err != nil {
-		return time.Time{}, false, err
+		return nil, time.Time{}, false, err
 	}
 
-	return nextCRLUpdate, updated, nil
+	return crls, nextCRLUpdate, updated, nil
 }
 
 // downloadMissingCRLs parses the certificates in the CA bundle, clientCAData, and returns a map of all CRLs that were
@@ -494,13 +522,48 @@ func reapStaleDirectories() {
 	log.V(4).Info("cleanup done")
 }
 
-// makeStagingDirectory creates a new staging directory, with the name format
-// mtls-[year][month][day]-[hour][minute][second], so that directories are unique but still sortable for debugging
-// purposes. The exact directory name is returned. Returns an error if the directory could not be created.
+// makeStagingDirectory creates a new, empty staging directory in mtlsBaseDirectory, creating mtlsBaseDirectory first if
+// it does not exist. Each call creates a distinct directory, even within the same second, so a staging directory is
+// never the directory that mtlsLatestSymlink points to, and writing to it does not change the installed files before
+// the update is committed. The name format is mtls-[year][month][day]-[hour][minute][second]-[random suffix], so that
+// directories are still sortable for debugging purposes. The exact directory name is returned. Returns an error if the
+// directory could not be created.
 func makeStagingDirectory() (string, error) {
-	stagingDirName := filepath.Join(mtlsBaseDirectory, fmt.Sprintf("mtls-%s", time.Now().Format("20060102-150405")))
-	if err := os.MkdirAll(stagingDirName, stagingDirPermissions); err != nil {
+	if err := os.MkdirAll(mtlsBaseDirectory, stagingDirPermissions); err != nil {
+		return "", err
+	}
+	prefix := fmt.Sprintf("mtls-%s-", stagingDirectoryTime().Format("20060102-150405"))
+	// os.MkdirTemp does not clean the directory name, but reapStaleDirectories compares cleaned paths with the target of
+	// mtlsLatestSymlink, so the name must be clean.
+	stagingDirName, err := os.MkdirTemp(filepath.Clean(mtlsBaseDirectory), prefix)
+	if err != nil {
+		return "", err
+	}
+	// os.MkdirTemp creates the directory with permissions 0700, so set stagingDirPermissions to give staging directories
+	// the same permissions as before.
+	if err := os.Chmod(stagingDirName, stagingDirPermissions); err != nil {
+		if removeErr := os.Remove(stagingDirName); removeErr != nil {
+			log.Error(removeErr, "failed to remove staging directory", "path", stagingDirName)
+		}
 		return "", err
 	}
 	return stagingDirName, nil
+}
+
+// GetCRLsUpdated returns true once the initial CRL processing has completed, meaning that all CRLs that the client CA
+// bundle requires have been downloaded and written to the CRL file, or that no CRLs are required. After it returns
+// true, it always returns true.
+func GetCRLsUpdated() bool {
+	crlsMutex.Lock()
+	defer crlsMutex.Unlock()
+	return crlsUpdated
+}
+
+// SetCRLsUpdated marks the initial CRL processing as complete. The state is one-way: there is intentionally no way to
+// reset it, because only the initial CRL processing needs to gate router readiness. Calling SetCRLsUpdated more than
+// once has no further effect.
+func SetCRLsUpdated() {
+	crlsMutex.Lock()
+	defer crlsMutex.Unlock()
+	crlsUpdated = true
 }
