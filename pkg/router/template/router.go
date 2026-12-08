@@ -496,7 +496,7 @@ func (r *templateRouter) watchMutualTLSCert() error {
 	caPath := os.Getenv("ROUTER_MUTUAL_TLS_AUTH_CA")
 	// If there are no CAs provided, there are no CRLs to download.
 	if len(caPath) == 0 {
-		crl.SetCRLsUpdated(true)
+		crl.SetCRLsUpdated()
 		return nil
 	}
 

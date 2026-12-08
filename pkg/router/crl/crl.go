@@ -67,10 +67,11 @@ var (
 	CRLFilename = filepath.Join(mtlsLatestSymlink, crlBasename)
 	// CABundleFilename is the fully qualified path to the currently in use CA bundle.
 	CABundleFilename = filepath.Join(mtlsLatestSymlink, caBundleBasename)
-	// crlsUpdated is true when all CRLs have been successfully updated, and false when there are missing CRLs.
-	// You must take crlsMutex before using crlsUpdated.
-	crlsUpdated = false
-	// crlsMutex protects crlsUpdated.
+	// crlsDownloaded is false until all CRLs have been successfully downloaded for the first time (or it has been
+	// determined that no CRLs are needed), after which it remains true.  It is used to delay readiness at startup
+	// and is never reset to false.  You must take crlsMutex before using crlsDownloaded.
+	crlsDownloaded = false
+	// crlsMutex protects crlsDownloaded.
 	crlsMutex = sync.Mutex{}
 )
 
@@ -139,7 +140,8 @@ func CABundleHasCRLs(caBundleFilename string) (bool, error) {
 // up-to-date. It will automatically refresh expired CRLs and download missing CRLs when it receives a message on
 // caUpdateChannel (indicating the CA bundle has been updated), or when any existing CRL expires. Whenever either the CA
 // bundle or the CRL file has changed, updateCallback is called, with a boolean indicating whether crl-file needs to be
-// specified in the HAProxy config.
+// specified in the HAProxy config. ManageCRLs also calls SetCRLsUpdated once all necessary CRLs have been downloaded
+// for the first time, or once it determines that the CA bundle does not specify any CRLs.
 func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, updateCallback func(bool)) {
 	go func() {
 		caUpdated := false
@@ -149,7 +151,10 @@ func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, update
 			log.Error(err, "failed to parse CA bundle", "CA bundle filename", caBundleFilename)
 			nextUpdate = time.Now().Add(errorBackoffTime)
 		} else if !shouldHaveCRLs {
-			SetCRLsUpdated(true)
+			// There are no CRLs to download, so readiness does not need to wait for
+			// the first CRL file update below, which could otherwise be delayed by
+			// errorBackoffTime if it fails.
+			SetCRLsUpdated()
 		}
 		for {
 			updated := false
@@ -181,9 +186,9 @@ func ManageCRLs(caBundleFilename string, caUpdateChannel <-chan struct{}, update
 				nextUpdate = time.Now().Add(errorBackoffTime)
 				continue
 			}
-			// After successfully updating the CRL file, reset caUpdated and mark CRLs as updated
+			// After successfully updating the CRL file, reset caUpdated and mark CRLs as updated.
 			caUpdated = false
-			SetCRLsUpdated(true)
+			SetCRLsUpdated()
 			if updated {
 				updateCallback(shouldHaveCRLs)
 			}
@@ -514,16 +519,18 @@ func makeStagingDirectory() (string, error) {
 	return stagingDirName, nil
 }
 
-// GetCRLsUpdated returns true if all necessary CRLs have been downloaded.
+// GetCRLsUpdated returns true once all necessary CRLs have been downloaded for the first time, or once it has been
+// determined that no CRLs are needed.  After it returns true, it keeps returning true, even if later CRL updates fail.
 func GetCRLsUpdated() bool {
 	crlsMutex.Lock()
 	defer crlsMutex.Unlock()
-	return crlsUpdated
+	return crlsDownloaded
 }
 
-// SetCRLsUpdated sets crlsUpdated to the specified value, indicating whether all necessary CRLs have been downloaded.
-func SetCRLsUpdated(value bool) {
+// SetCRLsUpdated records that all necessary CRLs have been downloaded, or that no CRLs are needed.  There is
+// intentionally no way to reset this to false: readiness only needs to wait for the initial CRL download at startup.
+func SetCRLsUpdated() {
 	crlsMutex.Lock()
 	defer crlsMutex.Unlock()
-	crlsUpdated = value
+	crlsDownloaded = true
 }
