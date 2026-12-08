@@ -69,6 +69,9 @@ var (
 	CRLFilename = filepath.Join(mtlsLatestSymlink, crlBasename)
 	// CABundleFilename is the fully qualified path to the currently in use CA bundle.
 	CABundleFilename = filepath.Join(mtlsLatestSymlink, caBundleBasename)
+	// stagingDirectoryTime returns the time used in staging directory names. It is a variable so that tests can create
+	// staging directories with the same timestamp.
+	stagingDirectoryTime = time.Now
 	// crlsUpdated is false until the initial CRL processing has completed (all CRLs that the client CA bundle requires
 	// have been downloaded and written to the CRL file, or no CRLs are required because the bundle has no CRL
 	// distribution points or no client CA is configured), and then remains true. It does not indicate whether HAProxy
@@ -519,12 +522,29 @@ func reapStaleDirectories() {
 	log.V(4).Info("cleanup done")
 }
 
-// makeStagingDirectory creates a new staging directory, with the name format
-// mtls-[year][month][day]-[hour][minute][second], so that directories are unique but still sortable for debugging
-// purposes. The exact directory name is returned. Returns an error if the directory could not be created.
+// makeStagingDirectory creates a new, empty staging directory in mtlsBaseDirectory, creating mtlsBaseDirectory first if
+// it does not exist. Each call creates a distinct directory, even within the same second, so a staging directory is
+// never the directory that mtlsLatestSymlink points to, and writing to it does not change the installed files before
+// the update is committed. The name format is mtls-[year][month][day]-[hour][minute][second]-[random suffix], so that
+// directories are still sortable for debugging purposes. The exact directory name is returned. Returns an error if the
+// directory could not be created.
 func makeStagingDirectory() (string, error) {
-	stagingDirName := filepath.Join(mtlsBaseDirectory, fmt.Sprintf("mtls-%s", time.Now().Format("20060102-150405")))
-	if err := os.MkdirAll(stagingDirName, stagingDirPermissions); err != nil {
+	if err := os.MkdirAll(mtlsBaseDirectory, stagingDirPermissions); err != nil {
+		return "", err
+	}
+	prefix := fmt.Sprintf("mtls-%s-", stagingDirectoryTime().Format("20060102-150405"))
+	// os.MkdirTemp does not clean the directory name, but reapStaleDirectories compares cleaned paths with the target of
+	// mtlsLatestSymlink, so the name must be clean.
+	stagingDirName, err := os.MkdirTemp(filepath.Clean(mtlsBaseDirectory), prefix)
+	if err != nil {
+		return "", err
+	}
+	// os.MkdirTemp creates the directory with permissions 0700, so set stagingDirPermissions to give staging directories
+	// the same permissions as before.
+	if err := os.Chmod(stagingDirName, stagingDirPermissions); err != nil {
+		if removeErr := os.Remove(stagingDirName); removeErr != nil {
+			log.Error(removeErr, "failed to remove staging directory", "path", stagingDirName)
+		}
 		return "", err
 	}
 	return stagingDirName, nil
