@@ -490,36 +490,45 @@ func (r *templateRouter) writeDefaultCert() error {
 	return nil
 }
 
+// setCRLsUpdated marks the initial CRL processing as complete. It is a variable so that tests can verify that
+// watchMutualTLSCert marks the CRLs as updated when no client CA is configured, without changing the crl package's
+// one-way state.
+var setCRLsUpdated = crl.SetCRLsUpdated
+
 // watchMutualTLSCert watches the directory containing the certificates for
 // mutual TLS and reloads the router if the directory contents change.
 func (r *templateRouter) watchMutualTLSCert() error {
 	caPath := os.Getenv("ROUTER_MUTUAL_TLS_AUTH_CA")
-	if len(caPath) != 0 {
-		r.haveClientCA = true
-		if err := crl.InitMTLSDirectory(caPath); err != nil {
-			return err
-		}
-		haveCRLs, err := crl.CABundleHasCRLs(caPath)
-		if err != nil {
-			log.V(0).Error(err, "failed to parse CA Bundle", "path", caPath)
-			return err
-		}
+	// If there are no CAs provided, there are no CRLs to download.
+	if len(caPath) == 0 {
+		setCRLsUpdated()
+		return nil
+	}
+
+	r.haveClientCA = true
+	if err := crl.InitMTLSDirectory(caPath); err != nil {
+		return err
+	}
+	haveCRLs, err := crl.CABundleHasCRLs(caPath)
+	if err != nil {
+		log.V(0).Error(err, "failed to parse CA Bundle", "path", caPath)
+		return err
+	}
+	r.haveCRLs = haveCRLs
+	caUpdateChannel := make(chan struct{})
+	crlReloadFn := func(haveCRLs bool) {
 		r.haveCRLs = haveCRLs
-		caUpdateChannel := make(chan struct{})
-		crlReloadFn := func(haveCRLs bool) {
-			r.haveCRLs = haveCRLs
-			log.V(0).Info("reloading to get updated client CA CRL", "name", crl.CRLFilename, "have CRLs", haveCRLs)
-			r.rateLimitedCommitFunction.RegisterChange()
-		}
-		crl.ManageCRLs(caPath, caUpdateChannel, crlReloadFn)
-		caReloadFn := func() {
-			// Send signal to CRL management goroutine that client CA has been changed
-			caUpdateChannel <- struct{}{}
-		}
-		if err := r.watchVolumeMountDir(filepath.Dir(caPath), caReloadFn); err != nil {
-			log.V(0).Error(err, "failed to establish watch on mTLS certificate directory")
-			return nil
-		}
+		log.V(0).Info("reloading to get updated client CA CRL", "name", crl.CRLFilename, "have CRLs", haveCRLs)
+		r.rateLimitedCommitFunction.RegisterChange()
+	}
+	crl.ManageCRLs(caPath, caUpdateChannel, crlReloadFn)
+	caReloadFn := func() {
+		// Send signal to CRL management goroutine that client CA has been changed
+		caUpdateChannel <- struct{}{}
+	}
+	if err := r.watchVolumeMountDir(filepath.Dir(caPath), caReloadFn); err != nil {
+		log.V(0).Error(err, "failed to establish watch on mTLS certificate directory")
+		return nil
 	}
 	return nil
 }
