@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	routev1 "github.com/openshift/api/route/v1"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/openshift/router/pkg/router/client/client_testutils"
+	"github.com/openshift/router/pkg/router/crl"
 )
 
 // TestCreateServiceUnit tests creating a service unit and finding it in router state
@@ -1769,4 +1771,17 @@ func TestReloadRouterSidecar(t *testing.T) {
 		require.EqualError(t, err, `error reloading router: Success=0`)
 	})
 
+}
+
+// TestWatchMutualTLSCertWithoutClientCA verifies that when no client CA is
+// configured for mutual TLS, watchMutualTLSCert succeeds without enabling
+// client certificate verification and marks CRLs as updated, so that the
+// readiness check does not wait for CRLs that will never be downloaded.
+func TestWatchMutualTLSCertWithoutClientCA(t *testing.T) {
+	t.Setenv("ROUTER_MUTUAL_TLS_AUTH_CA", "")
+
+	r := &templateRouter{}
+	require.NoError(t, r.watchMutualTLSCert())
+	assert.False(t, r.haveClientCA, "haveClientCA when ROUTER_MUTUAL_TLS_AUTH_CA is empty")
+	assert.True(t, crl.GetCRLsUpdated(), "CRLs marked as updated when ROUTER_MUTUAL_TLS_AUTH_CA is empty")
 }
