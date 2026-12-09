@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	g "github.com/onsi/ginkgo/v2"
 	o "github.com/onsi/gomega"
@@ -757,6 +758,7 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 			clientPod           = filepath.Join(buildPruningBaseDir, "test-client-pod.yaml")
 			clientPodName       = "hello-pod"
 			clientPodLabel      = "app=hello-pod"
+			initialReplicas     = 2
 			desiredReplicas     = 8
 			ingctrl             = util.IngressControllerDescription{
 				Name:      "ocp78239",
@@ -778,10 +780,12 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 
 		util.EnableDynamicConfigManager(oc, ingctrl)
 
-		compat_otp.By("2.0 Create a deployment and a client pod")
+		compat_otp.By("2.0 Create a two-replica deployment and a client pod")
 		ns := oc.Namespace()
 		util.CreateResourceFromFile(oc, ns, testPodSvc)
-		util.EnsurePodWithLabelReady(oc, ns, "name="+srvdmInfo)
+		// Configure health checks before creating the routes. Routers that
+		// cannot enable checks on a rendered single server reload on 1 -> 2.
+		util.ScaleDeploy(oc, ns, srvdmInfo, initialReplicas)
 		util.CreateResourceFromFile(oc, ns, clientPod)
 		util.EnsurePodWithLabelReady(oc, ns, clientPodLabel)
 
@@ -801,10 +805,22 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		reenBackend := "be_secure:" + ns + ":reen78239"
 		util.CheckDcmBackendConfig(oc, routerpod, httpBackend)
 		util.CheckDcmBackendConfig(oc, routerpod, reenBackend)
+		util.CheckDcmUpEndpoints(oc, routerpod, util.DCMServerStateCommand(httpBackend), initialReplicas)
+		util.CheckDcmUpEndpoints(oc, routerpod, util.DCMServerStateCommand(reenBackend), initialReplicas)
 		// DCM adds the servers for the new pods at runtime, so they must not be
-		// part of the configuration rendered for the single initial replica.
+		// part of the configuration rendered for the initial replicas.
 		httpRendered := util.RenderedHaproxyServerNames(oc, routerpod, httpBackend)
 		reenRendered := util.RenderedHaproxyServerNames(oc, routerpod, reenBackend)
+
+		compat_otp.By("5.1 Wait for the balance annotation to settle, then record the full-router reload count")
+		// The roundrobin annotations set in 4.0 trigger their own reload. Route
+		// creation and annotation changes can still be reloading the router here;
+		// wait until both backends render the new balance algorithm, then settle
+		// the count, so a delayed setup reload cannot be mistaken for one caused
+		// by the scale-up below.
+		util.EnsureHaproxyBlockConfigMatchRegexp(oc, routerpod, httpBackend, []string{`balance roundrobin`})
+		util.EnsureHaproxyBlockConfigMatchRegexp(oc, routerpod, reenBackend, []string{`balance roundrobin`})
+		initialReloads := util.WaitForRouterReloadCountStable(oc, routerpod, 5*time.Second, 2*time.Minute)
 
 		compat_otp.By("6.0 Scale up the deployment with the desired replicas strconv.Itoa(desiredReplicas)")
 		podList := util.ScaleDeploy(oc, ns, srvdmInfo, desiredReplicas)
@@ -824,6 +840,17 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		util.CheckDcmBackendConfig(oc, routerpod, reenBackend)
 		util.CheckDcmDynamicServerForPods(oc, routerpod, reenBackend, reenRendered, podList)
 		util.CheckDcmServersAccessible(oc, curlCmd, podList, 180, desiredReplicas)
+
+		compat_otp.By("9.0 Verify the scale-up added dynamic servers without a full router reload")
+		// The reload log count alone is not conclusive: if the log message
+		// changed, both readings could be zero and CheckNoRouterReload would pass
+		// vacuously. DCM must have added the new pods at runtime, so the rendered
+		// configuration must still declare only the original servers.
+		o.Expect(util.RenderedHaproxyServerNames(oc, routerpod, httpBackend)).To(o.Equal(httpRendered),
+			"haproxy.config for %s changed after scaling; the router re-rendered instead of adding DCM dynamic servers", httpBackend)
+		o.Expect(util.RenderedHaproxyServerNames(oc, routerpod, reenBackend)).To(o.Equal(reenRendered),
+			"haproxy.config for %s changed after scaling; the router re-rendered instead of adding DCM dynamic servers", reenBackend)
+		util.CheckNoRouterReload(oc, routerpod, initialReloads, 10*time.Second)
 	})
 
 	// OCPBUGS-75009(https://redhat.atlassian.net/browse/OCPBUGS-75009)
