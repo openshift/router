@@ -46,6 +46,7 @@ import (
 	"github.com/openshift/router/pkg/router/shutdown"
 	templateplugin "github.com/openshift/router/pkg/router/template"
 	haproxyconfigmanager "github.com/openshift/router/pkg/router/template/configmanager/haproxy"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 	"github.com/openshift/router/pkg/router/writerlease"
 	"github.com/openshift/router/pkg/version"
 )
@@ -56,6 +57,16 @@ const defaultReloadInterval = 5
 // defaultCommitInterval is how often (in seconds) to commit the "in-memory"
 // router changes made using the dynamic configuration manager.
 const defaultCommitInterval = 60 * 60
+
+const (
+	// haproxyVersionDetectionInterval is how long to wait before trying again
+	// to read the HAProxy version, after a failure to talk to HAProxy.
+	haproxyVersionDetectionInterval = time.Second
+
+	// haproxyVersionDetectionTimeout is the overall time, including all the
+	// attempts, given to read the HAProxy version when the router starts.
+	haproxyVersionDetectionTimeout = 30 * time.Second
+)
 
 var routerLong = heredoc.Doc(`
 	Start a router
@@ -639,6 +650,15 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// Also cancel the context as soon as a stop is requested while the router
+	// is still starting, e.g. while it waits for the HAProxy version.
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 
 	adminSocketURL := &url.URL{Scheme: "unix", Path: "/var/lib/haproxy/run/haproxy.sock"}
 	statsPort := o.StatsPort
@@ -813,6 +833,14 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 		return err
 	}
 
+	// The HAProxy version is detected only once, and before the first
+	// configuration is rendered and the first server is added via the
+	// Runtime API, so both share the same version and capabilities.
+	haproxyVersion, err := resolveHAProxyVersion(ctx, o.HAProxyAdminUnixSocket, haproxyVersionDetectionInterval, haproxyVersionDetectionTimeout)
+	if err != nil {
+		return err
+	}
+
 	var cfgManager templateplugin.ConfigManager
 	if o.UseHAProxyConfigManager {
 		cmopts := templateplugin.ConfigManagerOptions{
@@ -822,6 +850,7 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 			ExtendedValidation:    o.ExtendedValidation,
 			WorkingDir:            o.WorkingDir,
 			DefaultDestinationCA:  o.DefaultDestinationCAPath,
+			HAProxyVersion:        haproxyVersion,
 		}
 		cfgManager = haproxyconfigmanager.NewHAProxyConfigManager(cmopts)
 	}
@@ -862,6 +891,7 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 		HTTPResponseHeaders:           o.HTTPResponseHeaders,
 		HTTPRequestHeaders:            o.HTTPRequestHeaders,
 		EnableQAT:                     o.EnableQAT,
+		HAProxyVersion:                haproxyVersion,
 	}
 
 	svcFetcher := templateplugin.NewListWatchServiceLookup(kc.CoreV1(), o.ResyncInterval, o.Namespace)
@@ -1093,6 +1123,57 @@ func haproxyPidEmbedded() (int, error) {
 		return 0, fmt.Errorf("can't parse haproxy pid file: %s", err)
 	}
 	return value, nil
+}
+
+// resolveHAProxyVersion returns the version of the HAProxy instance managed by
+// the router. If the HAProxy admin unix socket of the sidecar is configured,
+// the version is read from it via detectHAProxyVersion, and an error means
+// that the router must not start. Otherwise HAProxy is managed via a reload
+// script, there is no Runtime API to query when the router starts, and the
+// version is reported as unknown.
+func resolveHAProxyVersion(ctx context.Context, adminUnixSocket string, interval, timeout time.Duration) (haproxyutil.HAProxyVersion, error) {
+	if len(adminUnixSocket) == 0 {
+		version := haproxyutil.NewUnknownHAProxyVersion(haproxyutil.UnknownVersionReasonEmbedded)
+		log.Info("HAProxy version is unknown", "reason", version.UnknownReason())
+		return version, nil
+	}
+	version, err := detectHAProxyVersion(ctx, adminUnixSocket, interval, timeout)
+	if err != nil {
+		return haproxyutil.HAProxyVersion{}, err
+	}
+	core, _ := version.Core()
+	log.Info("detected HAProxy version", "version", version.Full(), "core", core.String(), "autoSNIOptOut", version.SupportsAutoSNIOptOut())
+	return version, nil
+}
+
+// detectHAProxyVersion reads the HAProxy version via the "show version"
+// Runtime API command sent to unixSocket, usually the master socket of the
+// HAProxy sidecar. Failures to talk to HAProxy are retried every interval,
+// until the overall timeout expires or ctx is cancelled; the timeout also
+// interrupts an ongoing attempt. A reply that cannot be parsed is an error
+// straight away, since a responsive HAProxy always replies the same.
+func detectHAProxyVersion(ctx context.Context, unixSocket string, interval, timeout time.Duration) (haproxyutil.HAProxyVersion, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("timed out after %s", timeout))
+	defer cancel()
+
+	endpoint := "unix://" + unixSocket
+	for {
+		reply, err := client.RunCommand(ctx, endpoint, "show version", client.ClientOpts{})
+		if err == nil {
+			reply = strings.TrimSpace(reply)
+			core, err := haproxyutil.ParseVersion(reply)
+			if err != nil {
+				return haproxyutil.HAProxyVersion{}, fmt.Errorf("HAProxy at %q returned an unparseable version: %w", unixSocket, err)
+			}
+			return haproxyutil.NewDetectedHAProxyVersion(core, reply), nil
+		}
+		log.V(2).Info("failed to read the HAProxy version, trying again", "socket", unixSocket, "error", err.Error())
+		select {
+		case <-ctx.Done():
+			return haproxyutil.HAProxyVersion{}, fmt.Errorf("cannot read the HAProxy version from %q: %w; last error: %w", unixSocket, context.Cause(ctx), err)
+		case <-time.After(interval):
+		}
+	}
 }
 
 func haproxyPidSidecar(ctx context.Context, unixSocket string) func() (int, error) {

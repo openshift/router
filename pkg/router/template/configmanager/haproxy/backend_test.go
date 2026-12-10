@@ -1,13 +1,22 @@
 package haproxy
 
 import (
+	"strings"
 	"testing"
 
 	routev1 "github.com/openshift/api/route/v1"
 	templaterouter "github.com/openshift/router/pkg/router/template"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
+)
+
+// Versions of HAProxy used by tests that depend on its capabilities.
+var (
+	testHAProxy32      = haproxyutil.NewDetectedHAProxyVersion(haproxyutil.Version{Major: 3, Minor: 2, Patch: 15}, "3.2.15-1a2b3c")
+	testHAProxy34      = haproxyutil.NewDetectedHAProxyVersion(haproxyutil.Version{Major: 3, Minor: 4, Patch: 8}, "3.4.8-1b15b69")
+	testHAProxyUnknown = haproxyutil.NewUnknownHAProxyVersion(haproxyutil.UnknownVersionReasonEmbedded)
 )
 
 func TestBackendDynamicUpdate(t *testing.T) {
@@ -45,7 +54,8 @@ func TestBackendDynamicUpdate(t *testing.T) {
 		annotations     map[string]string
 		envvars         []string
 		defaultCA       string
-		cmdCustomResp   []string // 1:1 to `cmdExpected`, trailing empty items can be omited.
+		haproxyVersion  haproxyutil.HAProxyVersion // default: unknown
+		cmdCustomResp   []string                   // 1:1 to `cmdExpected`, trailing empty items can be omited.
 		addedExpected   bool
 		errExpected     string
 		errTypeExpected error
@@ -176,6 +186,111 @@ func TestBackendDynamicUpdate(t *testing.T) {
 				"set server route1/server1 state ready",
 			},
 		},
+		"should add reencrypt termination server opting out of auto SNI on haproxy 3.4": {
+			cmd:            cmdAdd,
+			tlsTermination: routev1.TLSTerminationReencrypt,
+			haproxyVersion: testHAProxy34,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 ssl alpn h2,http/1.1 verify none no-sni-auto no-check-sni-auto check-ssl check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should add reencrypt termination server with verify host opting out of auto SNI on haproxy 3.4": {
+			cmd:             cmdAdd,
+			tlsTermination:  routev1.TLSTerminationReencrypt,
+			verifyHost:      true,
+			serviceHostname: "route1.default.svc",
+			haproxyVersion:  testHAProxy34,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 ssl alpn h2,http/1.1 verifyhost route1.default.svc verify none no-sni-auto no-check-sni-auto check-ssl check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should add reencrypt termination server with default ca opting out of auto SNI on haproxy 3.4": {
+			cmd:             cmdAdd,
+			tlsTermination:  routev1.TLSTerminationReencrypt,
+			verifyHost:      true,
+			serviceHostname: "route1.default.svc",
+			defaultCA:       "/tmp/default-ca.pem",
+			haproxyVersion:  testHAProxy34,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 ssl alpn h2,http/1.1 verifyhost route1.default.svc verify required ca-file /tmp/default-ca.pem no-sni-auto no-check-sni-auto check-ssl check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should add reencrypt termination server with custom certificate opting out of auto SNI on haproxy 3.4": {
+			cmd:            cmdAdd,
+			tlsTermination: routev1.TLSTerminationReencrypt,
+			publicHostname: "route1.local",
+			certificates: map[string]templaterouter.Certificate{
+				"route1.local_pod": {
+					ID:         "default:route1",
+					Contents:   "-----BEGIN CERTIFICATE-----\nzzz\n-----END CERTIFICATE-----",
+					PrivateKey: "-----BEGIN PRIVATE KEY-----\nzzz\n-----END PRIVATE KEY-----",
+				},
+			},
+			haproxyVersion: testHAProxy34,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 ssl alpn h2,http/1.1 verify required ca-file /tmp/router/cacerts/default:route1.pem no-sni-auto no-check-sni-auto check-ssl check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should add reencrypt termination server without alpn opting out of auto SNI on haproxy 3.4": {
+			cmd:            cmdAdd,
+			tlsTermination: routev1.TLSTerminationReencrypt,
+			envvars:        []string{"ROUTER_DISABLE_HTTP2=true"},
+			haproxyVersion: testHAProxy34,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 ssl verify none no-sni-auto no-check-sni-auto check-ssl check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should add reencrypt termination server without opting out of auto SNI on haproxy 3.2": {
+			cmd:            cmdAdd,
+			tlsTermination: routev1.TLSTerminationReencrypt,
+			defaultCA:      "/tmp/default-ca.pem",
+			haproxyVersion: testHAProxy32,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 ssl alpn h2,http/1.1 verify required ca-file /tmp/default-ca.pem check-ssl check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should add reencrypt termination server without opting out of auto SNI on embedded mode": {
+			cmd:            cmdAdd,
+			tlsTermination: routev1.TLSTerminationReencrypt,
+			haproxyVersion: testHAProxyUnknown,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 ssl alpn h2,http/1.1 verify none check-ssl check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should add insecure server without opting out of auto SNI on haproxy 3.4": {
+			cmd:            cmdAdd,
+			haproxyVersion: testHAProxy34,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should add edge termination server without opting out of auto SNI on haproxy 3.4": {
+			cmd:            cmdAdd,
+			tlsTermination: routev1.TLSTerminationEdge,
+			appProto:       "h2c",
+			haproxyVersion: testHAProxy34,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 proto h2 check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should add passthrough termination server without opting out of auto SNI on haproxy 3.4": {
+			cmd:            cmdAdd,
+			tlsTermination: routev1.TLSTerminationPassthrough,
+			haproxyVersion: testHAProxy34,
+			cmdExpected: []string{
+				"add server route1/server1 10.0.1.11:9000 weight 1 check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
 		"should retry adding insecure server": {
 			cmd:           cmdAdd,
 			cmdCustomResp: []string{"Already exists a server ..."},
@@ -293,6 +408,25 @@ func TestBackendDynamicUpdate(t *testing.T) {
 			},
 		},
 
+		"should replace reencrypt server changing verify host opting out of auto SNI on haproxy 3.4": {
+			cmd:             cmdUpdate,
+			tlsTermination:  routev1.TLSTerminationReencrypt,
+			oldVerifyHost:   false,
+			verifyHost:      true,
+			serviceHostname: "route1.default.svc",
+			defaultCA:       "/tmp/default-ca.pem",
+			haproxyVersion:  testHAProxy34,
+			addedExpected:   true,
+			cmdCustomResp:   []string{defaultShowServersStateReply},
+			cmdExpected: []string{
+				"show servers state route1",
+				"set server route1/server1 state maint",
+				"del server route1/server1",
+				"add server route1/server1 10.0.1.11:9000 weight 1 ssl alpn h2,http/1.1 verifyhost route1.default.svc verify required ca-file /tmp/default-ca.pem no-sni-auto no-check-sni-auto check-ssl check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+
 		//
 		// replacing
 		"should replace an existing server": {
@@ -305,6 +439,21 @@ func TestBackendDynamicUpdate(t *testing.T) {
 				"set server route1/server1 state maint",
 				"del server route1/server1",
 				"add server route1/server1 10.0.1.11:9000 weight 1 check inter 5000ms",
+				"set server route1/server1 state ready",
+			},
+		},
+		"should replace an existing reencrypt server opting out of auto SNI on haproxy 3.4": {
+			cmd:            cmdReplace,
+			tlsTermination: routev1.TLSTerminationReencrypt,
+			haproxyVersion: testHAProxy34,
+			cmdCustomResp: []string{
+				defaultShowServersStateReply,
+			},
+			cmdExpected: []string{
+				"show servers state route1",
+				"set server route1/server1 state maint",
+				"del server route1/server1",
+				"add server route1/server1 10.0.1.11:9000 weight 1 ssl alpn h2,http/1.1 verify none no-sni-auto no-check-sni-auto check-ssl check inter 5000ms",
 				"set server route1/server1 state ready",
 			},
 		},
@@ -470,6 +619,10 @@ func TestBackendDynamicUpdate(t *testing.T) {
 
 	for name, test := range testCases {
 		t.Run(name, func(t *testing.T) {
+			for _, envvar := range test.envvars {
+				key, value, _ := strings.Cut(envvar, "=")
+				t.Setenv(key, value)
+			}
 			backendName := ptr.Deref(test.backendName, "route1")
 			endpointID := ptr.Deref(test.endpointID, "server1")
 			oldIP := ptr.Deref(test.oldIP, "10.0.1.11")
@@ -516,13 +669,13 @@ func TestBackendDynamicUpdate(t *testing.T) {
 			var err error
 			switch test.cmd {
 			case cmdAdd:
-				err = b.AddServer(cfg, svc, newEP, workingDir, test.defaultCA)
+				err = b.AddServer(cfg, svc, newEP, workingDir, test.defaultCA, test.haproxyVersion)
 			case cmdDel:
 				removed, err = b.DeleteServer(newEP)
 			case cmdUpdate:
-				addedFromUpdate, err = b.UpdateServer(cfg, svc, oldEP, newEP, isPassthrough, workingDir, test.defaultCA)
+				addedFromUpdate, err = b.UpdateServer(cfg, svc, oldEP, newEP, isPassthrough, workingDir, test.defaultCA, test.haproxyVersion)
 			case cmdReplace:
-				err = b.ReplaceServer(cfg, svc, oldEP, newEP, workingDir, test.defaultCA)
+				err = b.ReplaceServer(cfg, svc, oldEP, newEP, workingDir, test.defaultCA, test.haproxyVersion)
 			case cmdEnableHealth:
 				err = b.EnableHealthCheck(newEP)
 			case cmdDisableHealth:

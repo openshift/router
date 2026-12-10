@@ -1,6 +1,7 @@
 package haproxy
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 	templaterouter "github.com/openshift/router/pkg/router/template"
 	haproxytesting "github.com/openshift/router/pkg/router/template/configmanager/haproxy/testing"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 )
 
 // fakeRouter is a template router that only records Commit() calls. Any
@@ -180,4 +182,87 @@ func newTestConfigManager(t *testing.T, commitInterval time.Duration) (*haproxyC
 	cm.Register(testRouteID, &templaterouter.ServiceAliasConfig{}, route)
 
 	return cm, router
+}
+
+// TestReplaceRouteEndpointsAutoSNIOptOut verifies that the HAProxy version
+// provided to the config manager is kept, and that it decides whether the
+// re-encrypt servers added via the Runtime API opt out of the automatic SNI,
+// both when adding a server and when replacing it due to an update.
+func TestReplaceRouteEndpointsAutoSNIOptOut(t *testing.T) {
+	const routeID = templaterouter.ServiceAliasConfigKey("default:test-reencrypt")
+	const addServerPrefix = "add server be_secure:default:test-reencrypt/ep1 10.0.1.11:8443 weight 1 ssl alpn h2,http/1.1"
+	const addServerSuffix = " check-ssl check inter 5000ms"
+
+	testCases := map[string]struct {
+		haproxyVersion haproxyutil.HAProxyVersion
+		optOut         string
+	}{
+		"haproxy 3.4 opts out of auto SNI": {
+			haproxyVersion: testHAProxy34,
+			optOut:         " no-sni-auto no-check-sni-auto",
+		},
+		"haproxy 3.2 does not opt out of auto SNI": {
+			haproxyVersion: testHAProxy32,
+		},
+		"unknown version does not opt out of auto SNI": {
+			haproxyVersion: testHAProxyUnknown,
+		},
+	}
+
+	for name, test := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("ROUTER_DISABLE_HTTP2", "")
+			t.Setenv("ROUTER_BACKEND_CHECK_INTERVAL", "")
+
+			server := haproxytesting.StartFakeServerForTest(t)
+			t.Cleanup(server.Stop)
+
+			cm := NewHAProxyConfigManager(templaterouter.ConfigManagerOptions{
+				ConnectionInfo: server.SocketFile(),
+				CommitInterval: time.Hour,
+				WorkingDir:     t.TempDir(),
+				HAProxyVersion: test.haproxyVersion,
+			})
+			assert.Equal(t, test.haproxyVersion, cm.haproxyVersion)
+			timers := &fakeTimers{}
+			t.Cleanup(timers.Stop)
+			cm.afterFunc = timers.AfterFunc
+			cm.Initialize(&fakeRouter{}, "")
+
+			route := &routev1.Route{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-reencrypt"},
+				Spec: routev1.RouteSpec{
+					Host: "route.reencrypt.test",
+					TLS:  &routev1.TLSConfig{Termination: routev1.TLSTerminationReencrypt},
+				},
+			}
+			cfg := &templaterouter.ServiceAliasConfig{
+				Host:           route.Spec.Host,
+				TLSTermination: routev1.TLSTerminationReencrypt,
+			}
+			cm.Register(routeID, cfg, route)
+			svc := &templaterouter.ServiceUnit{Hostname: "test-reencrypt.default.svc"}
+
+			// NoHealthCheck avoids the dynamic health check commands, which the fake haproxy
+			// does not implement; the server is still added with its health check configured.
+			ep := templaterouter.Endpoint{ID: "ep1", IP: "10.0.1.11", Port: "8443", Weight: 1, NoHealthCheck: true}
+			require.NoError(t, cm.ReplaceRouteEndpoints(routeID, svc, nil, []templaterouter.Endpoint{ep}, 1))
+
+			// Changing the hostname verification requires the server to be replaced.
+			updatedEP := ep
+			updatedEP.VerifyHostname = true
+			require.NoError(t, cm.ReplaceRouteEndpoints(routeID, svc, []templaterouter.Endpoint{ep}, []templaterouter.Endpoint{updatedEP}, 1))
+
+			var addServerCmds []string
+			for _, cmd := range server.Commands() {
+				if strings.HasPrefix(cmd, "add server ") {
+					addServerCmds = append(addServerCmds, cmd)
+				}
+			}
+			assert.Equal(t, []string{
+				addServerPrefix + " verify none" + test.optOut + addServerSuffix,
+				addServerPrefix + " verifyhost test-reencrypt.default.svc verify none" + test.optOut + addServerSuffix,
+			}, addServerCmds)
+		})
+	}
 }

@@ -5,6 +5,8 @@ import (
 	"time"
 
 	routev1 "github.com/openshift/api/route/v1"
+
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 )
 
 // ServiceUnit represents a service and its endpoints.
@@ -196,6 +198,12 @@ type ConfigManagerOptions struct {
 	// to verify backend server certificates for re-encrypt routes when no
 	// route-specific destination CA is configured.
 	DefaultDestinationCA string
+
+	// HAProxyVersion is the version of the HAProxy instance managed by the
+	// router, detected once when the router starts. It must be the same one
+	// used to render the configuration file, so that servers added via the
+	// Runtime API are configured the same way as the ones in the file.
+	HAProxyVersion haproxyutil.HAProxyVersion
 }
 
 // ConfigManager is used by the router to make configuration changes using
