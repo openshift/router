@@ -18,6 +18,7 @@ import (
 
 	routev1 "github.com/openshift/api/route/v1"
 
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 	unidlingapi "github.com/openshift/router/pkg/router/unidling"
 )
 
@@ -72,6 +73,10 @@ type TemplatePluginConfig struct {
 	HTTPResponseHeaders           []HTTPHeader
 	HTTPRequestHeaders            []HTTPHeader
 	EnableQAT                     bool
+	// HAProxyVersion is the version of the HAProxy instance managed by the
+	// router, detected once when the router starts. It should be the same
+	// one provided to the dynamic configuration manager, if any.
+	HAProxyVersion haproxyutil.HAProxyVersion
 }
 
 // RouterInterface controls the interaction of the plugin with the underlying router implementation
@@ -177,6 +182,7 @@ func NewTemplatePlugin(cfg TemplatePluginConfig, lookupSvc ServiceLookup) (*Temp
 		httpResponseHeaders:           cfg.HTTPResponseHeaders,
 		httpRequestHeaders:            cfg.HTTPRequestHeaders,
 		enableQAT:                     cfg.EnableQAT,
+		haproxyVersion:                cfg.HAProxyVersion,
 	}
 	router, err := newTemplateRouter(templateRouterCfg)
 	if err != nil {
