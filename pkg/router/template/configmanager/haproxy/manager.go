@@ -122,6 +122,7 @@ func NewHAProxyConfigManager(options templaterouter.ConfigManagerOptions) *hapro
 		serverOptions: serverOptions{
 			workingDir:           options.WorkingDir,
 			defaultDestinationCA: options.DefaultDestinationCA,
+			haproxyVersion:       options.HAProxyVersion,
 		},
 
 		client:           client,
