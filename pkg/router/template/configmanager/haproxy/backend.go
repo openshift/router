@@ -11,6 +11,7 @@ import (
 
 	v1 "github.com/openshift/api/route/v1"
 	templaterouter "github.com/openshift/router/pkg/router/template"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 )
 
 // BackendServerState indicates the state for a haproxy backend server.
@@ -102,6 +103,12 @@ type serverOptions struct {
 	// verify the server certificates of re-encrypt routes when no
 	// route-specific destination CA is configured.
 	defaultDestinationCA string
+
+	// haproxyVersion is the version of the HAProxy instance managed by the
+	// router, detected once when the router starts. It is the same version
+	// used to render the configuration file, so that dynamically added servers
+	// are configured the same way as the ones in the file.
+	haproxyVersion haproxyutil.HAProxyVersion
 }
 
 // backendServer is internally used for managing a haproxy backend server.
@@ -463,6 +470,12 @@ func (b *Backend) innerAddServer(cfg *templaterouter.ServiceAliasConfig, svc *te
 			cmd += " verify required ca-file " + opts.defaultDestinationCA
 		} else {
 			cmd += " verify none"
+		}
+		// Opt out of the automatic SNI selection, which would send the route hostname as the backend SNI and
+		// make HAProxy verify the backend certificate against it. no-check-sni-auto does the same for health
+		// checks, defensively. Keep in sync with the template, which uses the same gate.
+		if opts.haproxyVersion.SupportsAutoSNIOptOut() {
+			cmd += " no-sni-auto no-check-sni-auto"
 		}
 		cmd += " check-ssl"
 	case "", v1.TLSTerminationEdge:

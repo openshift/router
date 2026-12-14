@@ -9,9 +9,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"text/template"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	routev1 "github.com/openshift/api/route/v1"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/openshift/router/pkg/router/client/client_testutils"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 )
 
 // TestCreateServiceUnit tests creating a service unit and finding it in router state
@@ -1769,4 +1774,61 @@ func TestReloadRouterSidecar(t *testing.T) {
 		require.EqualError(t, err, `error reloading router: Success=0`)
 	})
 
+}
+
+// TestNewTemplatePluginHAProxyVersion verifies that the HAProxy version given
+// to the template plugin is kept by the template router for its lifetime, and
+// provided as is to the templates whenever the configuration is written.
+func TestNewTemplatePluginHAProxyVersion(t *testing.T) {
+	t.Setenv("ROUTER_MUTUAL_TLS_AUTH_CA", "")
+
+	testCases := map[string]struct {
+		version  haproxyutil.HAProxyVersion
+		expected string
+	}{
+		"detected 3.4": {
+			version:  testHAProxy34,
+			expected: `3.4.8 ("3.4.8-1b15b69") true`,
+		},
+		"detected 3.2": {
+			version:  testHAProxy32,
+			expected: `3.2.15 ("3.2.15-1a2b3c") false`,
+		},
+		"unknown on embedded mode": {
+			version:  testHAProxyUnknown,
+			expected: `unknown (embedded) false`,
+		},
+	}
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			// The template router registers its metrics in the default registerer,
+			// a new one per router avoids duplicated registrations in the process.
+			defaultRegisterer := prometheus.DefaultRegisterer
+			prometheus.DefaultRegisterer = prometheus.NewRegistry()
+			t.Cleanup(func() { prometheus.DefaultRegisterer = defaultRegisterer })
+
+			dir := t.TempDir()
+			plugin, err := NewTemplatePlugin(TemplatePluginConfig{
+				WorkingDir:             dir,
+				TemplatePath:           filepath.Join("..", "..", "..", "images", "router", "haproxy", "conf", "haproxy-config.template"),
+				DefaultCertificatePath: filepath.Join(dir, "default.pem"),
+				ReloadFn:               func(bool) error { return nil },
+				ReloadInterval:         time.Hour,
+				HAProxyVersion:         tc.version,
+			}, nil)
+			require.NoError(t, err)
+			router := plugin.Router.(*templateRouter)
+			assert.Equal(t, tc.version, router.haproxyVersion)
+
+			router.lock.Lock()
+			defer router.lock.Unlock()
+			router.templates = map[string]*template.Template{
+				"conf/version": template.Must(template.New("conf/version").Parse(`{{ .HAProxyVersion }} {{ .HAProxyVersion.SupportsAutoSNIOptOut }}`)),
+			}
+			require.NoError(t, router.writeConfig())
+			content, err := os.ReadFile(filepath.Join(dir, "conf", "version"))
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, string(content))
+		})
+	}
 }

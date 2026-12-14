@@ -28,6 +28,7 @@ import (
 	"github.com/openshift/router/pkg/router/client"
 	"github.com/openshift/router/pkg/router/crl"
 	"github.com/openshift/router/pkg/router/template/limiter"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 )
 
 var log = logf.Logger.WithName("template")
@@ -141,6 +142,11 @@ type templateRouter struct {
 	// enableQAT configures HAProxy to offload TLS operations to Intel
 	// QuickAssist Technology (QAT) devices.
 	enableQAT bool
+	// haproxyVersion is the version of the HAProxy instance managed by the
+	// router, detected once when the router starts and kept for its whole
+	// lifetime. Configuration that depends on HAProxy capabilities must use
+	// its capability gates instead of querying HAProxy again.
+	haproxyVersion haproxyutil.HAProxyVersion
 }
 
 // templateRouterCfg holds all configuration items required to initialize the template router
@@ -171,6 +177,7 @@ type templateRouterCfg struct {
 	httpResponseHeaders           []HTTPHeader
 	httpRequestHeaders            []HTTPHeader
 	enableQAT                     bool
+	haproxyVersion                haproxyutil.HAProxyVersion
 }
 
 // templateConfig is a subset of the templateRouter information that should be passed to the template for generating
@@ -225,6 +232,10 @@ type templateData struct {
 	// EnableQAT configures HAProxy to offload TLS operations to Intel
 	// QuickAssist Technology (QAT) devices.
 	EnableQAT bool
+	// HAProxyVersion is the version of the HAProxy instance managed by the
+	// router. The template should only use its capability gates, e.g.
+	// SupportsAutoSNIOptOut, instead of comparing versions by itself.
+	HAProxyVersion haproxyutil.HAProxyVersion
 }
 
 func newTemplateRouter(cfg templateRouterCfg) (*templateRouter, error) {
@@ -291,6 +302,7 @@ func newTemplateRouter(cfg templateRouterCfg) (*templateRouter, error) {
 		httpResponseHeaders:           cfg.httpResponseHeaders,
 		httpRequestHeaders:            cfg.httpRequestHeaders,
 		enableQAT:                     cfg.enableQAT,
+		haproxyVersion:                cfg.haproxyVersion,
 
 		metricReload:        metricsReload,
 		metricReloadFailure: metricReloadFailure,
@@ -675,6 +687,7 @@ func (r *templateRouter) writeConfig() error {
 			HTTPRequestHeaders:            r.httpRequestHeaders,
 			CertificateIndex:              certificateIndex,
 			EnableQAT:                     r.enableQAT,
+			HAProxyVersion:                r.haproxyVersion,
 		}
 		if err := template.Execute(file, data); err != nil {
 			file.Close()
