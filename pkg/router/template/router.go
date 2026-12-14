@@ -307,6 +307,7 @@ func newTemplateRouter(cfg templateRouterCfg) (*templateRouter, error) {
 	if err := router.watchMutualTLSCert(); err != nil {
 		return nil, err
 	}
+	router.watchDefaultDestinationCA()
 	if router.dynamicConfigManager != nil {
 		log.V(0).Info("initializing dynamic config manager ... ")
 		router.dynamicConfigManager.Initialize(router, router.defaultCertificatePath)
@@ -522,6 +523,44 @@ func (r *templateRouter) watchMutualTLSCert() error {
 		}
 	}
 	return nil
+}
+
+// watchDefaultDestinationCA watches the directory containing the default
+// destination CA bundle and reloads the router when the bundle changes.
+//
+// HAProxy reads the CA bundle referenced by "ca-file" only when it starts or
+// reloads, and the rendered configuration only references the bundle by path,
+// so updating the bundle on disk does not change the configuration. Without
+// an explicit reload, HAProxy would keep verifying re-encrypt backends against
+// the outdated bundle that it has in memory until some unrelated change
+// happens to trigger a reload. This is especially true when the dynamic
+// config manager is enabled, since servers added via the runtime API reuse the
+// bundle that HAProxy has already loaded.
+//
+// The bundle is expected to be provided by a configmap or secret volume mount.
+// If the watch cannot be established, for example because the bundle is a
+// plain file instead of a volume mount, an error is logged and the router
+// continues without reloading on bundle changes.
+func (r *templateRouter) watchDefaultDestinationCA() {
+	caPath := r.defaultDestinationCAPath
+	if len(caPath) == 0 {
+		return
+	}
+	reloadFn := func() {
+		// The initial sync writes the configuration and reloads HAProxy
+		// anyway, which makes HAProxy read the current bundle. Reloading
+		// before that would cause HAProxy to serve a partial
+		// configuration, so skip the reload in that case.
+		if !r.SyncedAtLeastOnce() {
+			log.V(0).Info("default destination CA changed before initial sync, skipping reload", "path", caPath)
+			return
+		}
+		log.V(0).Info("reloading to get updated default destination CA", "path", caPath)
+		r.rateLimitedCommitFunction.RegisterChange()
+	}
+	if err := r.watchVolumeMountDir(filepath.Dir(caPath), reloadFn); err != nil {
+		log.V(0).Error(err, "failed to establish watch on default destination CA directory, changes to the CA will not trigger a reload", "path", caPath)
+	}
 }
 
 // Commit applies the changes made to the router configuration - persists
