@@ -478,7 +478,10 @@ func TestBackendDynamicUpdate(t *testing.T) {
 			port := ptr.Deref(test.port, "9000")
 			oldWeight := ptr.Deref(test.oldWeight, 1)
 			newWeight := ptr.Deref(test.weight, 1)
-			workingDir := ptr.Deref(test.workingDir, "/tmp")
+			opts := serverOptions{
+				workingDir:           ptr.Deref(test.workingDir, "/tmp"),
+				defaultDestinationCA: test.defaultCA,
+			}
 
 			cfg := &templaterouter.ServiceAliasConfig{
 				TLSTermination:        test.tlsTermination,
@@ -516,13 +519,13 @@ func TestBackendDynamicUpdate(t *testing.T) {
 			var err error
 			switch test.cmd {
 			case cmdAdd:
-				err = b.AddServer(cfg, svc, newEP, workingDir, test.defaultCA)
+				err = b.AddServer(cfg, svc, newEP, opts)
 			case cmdDel:
 				removed, err = b.DeleteServer(newEP)
 			case cmdUpdate:
-				addedFromUpdate, err = b.UpdateServer(cfg, svc, oldEP, newEP, isPassthrough, workingDir, test.defaultCA)
+				addedFromUpdate, err = b.UpdateServer(cfg, svc, oldEP, newEP, isPassthrough, opts)
 			case cmdReplace:
-				err = b.ReplaceServer(cfg, svc, oldEP, newEP, workingDir, test.defaultCA)
+				err = b.ReplaceServer(cfg, svc, oldEP, newEP, opts)
 			case cmdEnableHealth:
 				err = b.EnableHealthCheck(newEP)
 			case cmdDisableHealth:
