@@ -320,6 +320,74 @@ func TestHAProxyQATConfig(t *testing.T) {
 	}
 }
 
+// TestHAProxyHSTSWhitespace verifies that HSTS annotations cannot introduce
+// control characters into the generated configuration.
+func TestHAProxyHSTSWhitespace(t *testing.T) {
+	whitespaceCases := []struct {
+		name  string
+		value string
+		valid bool
+	}{
+		{name: "none", value: "", valid: true},
+		{name: "space", value: " ", valid: true},
+		{name: "tab", value: "\t", valid: true},
+		{name: "LF", value: "\n"},
+		{name: "CR", value: "\r"},
+		{name: "CRLF", value: "\r\n"},
+		{name: "form-feed", value: "\f"},
+	}
+	positions := []struct {
+		name   string
+		format string
+	}{
+		{name: "before-prefix-semicolon", format: "includeSubDomains%s;max-age=99999"},
+		{name: "after-prefix-semicolon", format: "preload;%smax-age=99999"},
+		{name: "before-equals", format: `max-age%s="99999"`},
+		{name: "after-equals", format: "max-age=%s99999"},
+		{name: "before-suffix-semicolon", format: "max-age=99999%s;includeSubDomains"},
+		{name: "after-suffix-semicolon", format: `max-age="99999";%sPREload`},
+	}
+	for _, termination := range []struct {
+		value   routev1.TLSTerminationType
+		backend string
+	}{
+		{value: routev1.TLSTerminationEdge, backend: "be_edge_http"},
+		{value: routev1.TLSTerminationReencrypt, backend: "be_secure"},
+	} {
+		for _, whitespace := range whitespaceCases {
+			for _, position := range positions {
+				t.Run(string(termination.value)+"/"+whitespace.name+"/"+position.name, func(t *testing.T) {
+					annotation := fmt.Sprintf(position.format, whitespace.value)
+					rendered := renderHAProxyConfig(t, templateData{
+						BindPorts: true,
+						State: map[ServiceAliasConfigKey]ServiceAliasConfig{
+							"test:hsts": {
+								Host:           "hsts.example.com",
+								TLSTermination: termination.value,
+								Annotations: map[string]string{
+									"haproxy.router.openshift.io/hsts_header": annotation,
+								},
+							},
+						},
+					})
+					if !strings.Contains(rendered, "\nbackend "+termination.backend+":test:hsts\n") {
+						t.Fatal("HSTS validation must not remove the route backend")
+					}
+					const directive = "http-response set-header Strict-Transport-Security"
+					if whitespace.valid {
+						want := "\n  " + directive + " '" + annotation + "'\n"
+						if !strings.Contains(rendered, want) {
+							t.Errorf("missing HSTS directive %q", want)
+						}
+					} else if strings.Contains(rendered, directive) {
+						t.Errorf("invalid HSTS annotation %q emitted an HSTS directive", annotation)
+					}
+				})
+			}
+		}
+	}
+}
+
 // renderHAProxyConfig renders the HAProxy configuration template with data.
 func renderHAProxyConfig(t *testing.T, data templateData) string {
 	t.Helper()
