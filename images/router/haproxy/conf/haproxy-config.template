@@ -830,6 +830,11 @@ backend {{ genBackendNamePrefix $cfg.TLSTermination }}:{{ $cfgIdx }}
                     {{- else }} verify none
                     {{- end }}
                   {{- end }}
+                  {{- /* Opt out of the automatic SNI selection, which would send the route hostname as the backend SNI and */}}
+                  {{- /* make HAProxy verify the backend certificate against it. no-check-sni-auto does the same for health */}}
+                  {{- /* checks, defensively. Keep in sync with backend.go/innerAddServer(), which uses the same gate. */}}
+                  {{- if $.HAProxyVersion.SupportsAutoSNIOptOut }} no-sni-auto no-check-sni-auto
+                  {{- end }}
                 {{- else if or (eq $cfg.TLSTermination "") (eq $cfg.TLSTermination "edge") }}
                   {{- if or (eq $endpoint.AppProtocol "h2c") (eq $endpoint.AppProtocol "kubernetes.io/h2c") }} proto h2
                   {{- end }}

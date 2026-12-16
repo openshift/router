@@ -80,17 +80,12 @@ type haproxyConfigManager struct {
 	// router is the associated template router.
 	router templaterouter.RouterInterface
 
-	// workingDir is the router's working directory containing configuration
-	// files, certificates, and other router-managed resources.
-	workingDir string
-
 	// defaultCertificate is the default certificate bytes.
 	defaultCertificate string
 
-	// defaultDestinationCA is the path to the default CA certificate file used
-	// to verify backend server certificates for re-encrypt routes when no
-	// route-specific destination CA is configured.
-	defaultDestinationCA string
+	// serverOptions are the settings that apply to every backend server added
+	// by the config manager.
+	serverOptions serverOptions
 
 	// client is the client used to dynamically manage haproxy.
 	client *Client
@@ -123,9 +118,12 @@ func NewHAProxyConfigManager(options templaterouter.ConfigManagerOptions) *hapro
 		commitInterval:        options.CommitInterval,
 		wildcardRoutesAllowed: options.WildcardRoutesAllowed,
 		extendedValidation:    options.ExtendedValidation,
-		workingDir:            options.WorkingDir,
 		defaultCertificate:    "",
-		defaultDestinationCA:  options.DefaultDestinationCA,
+		serverOptions: serverOptions{
+			workingDir:           options.WorkingDir,
+			defaultDestinationCA: options.DefaultDestinationCA,
+			haproxyVersion:       options.HAProxyVersion,
+		},
 
 		client:           client,
 		reloadInProgress: false,
@@ -299,7 +297,7 @@ func (cm *haproxyConfigManager) ReplaceRouteEndpoints(id templaterouter.ServiceA
 	// process has a more accurate configuration in case it lives longer due to persistent connections.
 	var errs []error
 	for name, ep := range addedEndpoints {
-		if err := backend.AddServer(entry.backend, svc, ep, cm.workingDir, cm.defaultDestinationCA); err != nil {
+		if err := backend.AddServer(entry.backend, svc, ep, cm.serverOptions); err != nil {
 			errs = append(errs, fmt.Errorf("error adding backend server %s: %w", name, err))
 		}
 	}
@@ -307,7 +305,7 @@ func (cm *haproxyConfigManager) ReplaceRouteEndpoints(id templaterouter.ServiceA
 	for name, epPair := range modifiedEndpoints {
 		oldEP := epPair.oldEP
 		newEP := epPair.newEP
-		if added, err := backend.UpdateServer(entry.backend, svc, oldEP, newEP, entry.termination == routev1.TLSTerminationPassthrough, cm.workingDir, cm.defaultDestinationCA); err != nil {
+		if added, err := backend.UpdateServer(entry.backend, svc, oldEP, newEP, entry.termination == routev1.TLSTerminationPassthrough, cm.serverOptions); err != nil {
 			errs = append(errs, fmt.Errorf("error updating backend server %s: %w", name, err))
 		} else if added {
 			addedFromUpdate = append(addedFromUpdate, newEP)
@@ -347,7 +345,7 @@ func (cm *haproxyConfigManager) ReplaceRouteEndpoints(id templaterouter.ServiceA
 				err := backend.EnableHealthCheck(ep)
 				if errors.Is(err, ErrHealthCheckNotConfigured) {
 					// Health check not configured on this server. Replace it dynamically to reconfigure with health check.
-					err = backend.ReplaceServer(entry.backend, svc, ep, ep, cm.workingDir, cm.defaultDestinationCA)
+					err = backend.ReplaceServer(entry.backend, svc, ep, ep, cm.serverOptions)
 					if err == nil {
 						// Server replaced successfully, mark to enable health check later.
 						newEPs = append(newEPs, ep)

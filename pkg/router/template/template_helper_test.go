@@ -15,8 +15,16 @@ import (
 
 	routev1 "github.com/openshift/api/route/v1"
 	templateutil "github.com/openshift/router/pkg/router/template/util"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+)
+
+// Versions of HAProxy used by tests that depend on its capabilities.
+var (
+	testHAProxy32      = haproxyutil.NewDetectedHAProxyVersion(haproxyutil.Version{Major: 3, Minor: 2, Patch: 15}, "3.2.15-1a2b3c")
+	testHAProxy34      = haproxyutil.NewDetectedHAProxyVersion(haproxyutil.Version{Major: 3, Minor: 4, Patch: 8}, "3.4.8-1b15b69")
+	testHAProxyUnknown = haproxyutil.NewUnknownHAProxyVersion(haproxyutil.UnknownVersionReasonEmbedded)
 )
 
 func buildServiceAliasConfig(name, namespace, host, path string, termination routev1.TLSTerminationType, policy routev1.InsecureEdgeTerminationPolicyType, wildcard bool) ServiceAliasConfig {
@@ -318,6 +326,151 @@ func TestHAProxyQATConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHAProxyAutoSNIOptOutConfig verifies that re-encrypt servers opt out of
+// the automatic SNI selection only if the HAProxy version supports it, right
+// after the existing TLS options, which are kept untouched, and that servers
+// of other route types never opt out.
+func TestHAProxyAutoSNIOptOutConfig(t *testing.T) {
+	t.Setenv("ROUTER_DISABLE_HTTP2", "")
+	t.Setenv("ROUTER_BACKEND_CHECK_INTERVAL", "")
+	t.Setenv("ROUTER_BACKEND_PROCESS_ENDPOINTS", "")
+
+	const optOut = " no-sni-auto no-check-sni-auto"
+	const workingDir = "/var/lib/haproxy"
+	const defaultCA = "/var/run/configmaps/service-ca/service-ca.crt"
+
+	svcKey := ServiceUnitKey("dev/app")
+	serviceUnits := map[ServiceUnitKey]ServiceUnit{
+		svcKey: {
+			Name:     "dev/app",
+			Hostname: "app.dev.svc",
+			EndpointTable: []Endpoint{
+				{ID: "ept1", IP: "10.0.1.11", Port: "8443", IdHash: "hash1"},
+				{ID: "ept2", IP: "10.0.1.12", Port: "8443", IdHash: "hash2"},
+			},
+		},
+	}
+	newRoute := func(name string, termination routev1.TLSTerminationType) ServiceAliasConfig {
+		cfg := buildServiceAliasConfig(name, "dev", name+".apps.example.com", "", termination, routev1.InsecureEdgeTerminationPolicyNone, false)
+		cfg.ServiceUnitNames = map[ServiceUnitKey]int32{svcKey: 1}
+		cfg.ActiveServiceUnits = 1
+		cfg.ActiveEndpoints = 2
+		return cfg
+	}
+
+	testCases := []struct {
+		name string
+		// configure customizes the re-encrypt route
+		configure func(cfg *ServiceAliasConfig)
+		defaultCA string
+		// disableHTTP2 disables HTTP/2, which removes ALPN from the servers
+		disableHTTP2 bool
+		// tlsOptions are the expected options of the re-encrypt servers,
+		// excluding the auto SNI opt-out
+		tlsOptions string
+	}{
+		{
+			name: "re-encrypt with route destination CA",
+			configure: func(cfg *ServiceAliasConfig) {
+				cfg.Certificates[cfg.Host+destCertPostfix] = Certificate{ID: "dev:reencrypt_pod", Contents: "destination-ca"}
+			},
+			tlsOptions: " ssl alpn h2,http/1.1 verify required ca-file " + workingDir + "/router/cacerts/dev:reencrypt.pem",
+		},
+		{
+			name: "re-encrypt with default destination CA and service hostname verification",
+			configure: func(cfg *ServiceAliasConfig) {
+				cfg.VerifyServiceHostname = true
+			},
+			defaultCA:  defaultCA,
+			tlsOptions: " ssl alpn h2,http/1.1 verifyhost app.dev.svc verify required ca-file " + defaultCA,
+		},
+		{
+			name:       "re-encrypt without destination CA",
+			configure:  func(cfg *ServiceAliasConfig) {},
+			tlsOptions: " ssl alpn h2,http/1.1 verify none",
+		},
+		{
+			name:         "re-encrypt without destination CA and HTTP/2 disabled",
+			configure:    func(cfg *ServiceAliasConfig) {},
+			disableHTTP2: true,
+			tlsOptions:   " ssl verify none",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.disableHTTP2 {
+				t.Setenv("ROUTER_DISABLE_HTTP2", "true")
+			}
+			reencrypt := newRoute("reencrypt", routev1.TLSTerminationReencrypt)
+			tc.configure(&reencrypt)
+			state := map[ServiceAliasConfigKey]ServiceAliasConfig{
+				"dev:reencrypt":   reencrypt,
+				"dev:insecure":    newRoute("insecure", ""),
+				"dev:edge":        newRoute("edge", routev1.TLSTerminationEdge),
+				"dev:passthrough": newRoute("passthrough", routev1.TLSTerminationPassthrough),
+			}
+			render := func(version haproxyutil.HAProxyVersion) (string, map[string][]string) {
+				rendered := renderHAProxyConfig(t, templateData{
+					WorkingDir:           workingDir,
+					State:                state,
+					ServiceUnits:         serviceUnits,
+					DefaultDestinationCA: tc.defaultCA,
+					BindPorts:            true,
+					HAProxyVersion:       version,
+				})
+				return rendered, serverLinesByBackend(rendered)
+			}
+
+			rendered34, servers34 := render(testHAProxy34)
+			rendered32, servers32 := render(testHAProxy32)
+			renderedUnknown, _ := render(testHAProxyUnknown)
+
+			// re-encrypt servers opt out on 3.4, right after the TLS options
+			require.Len(t, servers34["be_secure:dev:reencrypt"], 2)
+			for _, line := range servers34["be_secure:dev:reencrypt"] {
+				assert.Contains(t, line, tc.tlsOptions+optOut+" check inter 5000ms")
+			}
+			assert.Equal(t, 2, strings.Count(rendered34, optOut))
+
+			// servers of other route types never opt out
+			for _, backend := range []string{"be_http:dev:insecure", "be_edge_http:dev:edge", "be_tcp:dev:passthrough"} {
+				require.Len(t, servers34[backend], 2, backend)
+				for _, line := range servers34[backend] {
+					assert.NotContains(t, line, "sni-auto", backend)
+				}
+			}
+
+			// no server opts out on 3.2 or with an unknown version
+			for _, line := range servers32["be_secure:dev:reencrypt"] {
+				assert.Contains(t, line, tc.tlsOptions+" check inter 5000ms")
+			}
+			assert.NotContains(t, rendered32, "sni-auto")
+			assert.NotContains(t, renderedUnknown, "sni-auto")
+			assert.Equal(t, rendered32, renderedUnknown)
+
+			// nothing else changes, including TLS verification and health check options
+			assert.Equal(t, rendered32, strings.ReplaceAll(rendered34, optOut, ""))
+		})
+	}
+}
+
+// serverLinesByBackend returns the server lines of each backend of a rendered
+// HAProxy configuration, indexed by the backend name.
+func serverLinesByBackend(rendered string) map[string][]string {
+	servers := make(map[string][]string)
+	var backend string
+	for _, line := range strings.Split(rendered, "\n") {
+		if name, found := strings.CutPrefix(line, "backend "); found {
+			backend = strings.TrimSpace(name)
+			continue
+		}
+		if strings.HasPrefix(line, "  server ") {
+			servers[backend] = append(servers[backend], line)
+		}
+	}
+	return servers
 }
 
 // renderHAProxyConfig renders the HAProxy configuration template with data.
