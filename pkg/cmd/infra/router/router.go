@@ -172,11 +172,25 @@ func (o *RouterSelection) AdmissionCheck(route *routev1.Route) error {
 	return nil
 }
 
+// maxRoutePathLength is the maximum length of a route spec.path that the
+// router will admit.  Longer paths would make the generated HAProxy map
+// lines exceed the line length HAProxy can load: HAProxy reads map-file
+// lines with fgets() into a fixed 16 KiB buffer regardless of
+// tune.bufsize, and silently splits longer lines into multiple map
+// entries (see https://github.com/haproxy/haproxy/issues/3537), which
+// corrupts the router's host-to-backend maps.  Rejecting such routes
+// keeps the generated map files well under that limit.
+const maxRoutePathLength = 4096
+
 // RouteAdmissionFunc returns a func that checks if a route can be admitted
 // based on denylist & allowlist checks and wildcard routes policy setting.
 // Note: Entries in the denylist take precedence over the allowlist ones.
 func (o *RouterSelection) RouteAdmissionFunc() controller.RouteAdmissionFunc {
 	return func(route *routev1.Route) error {
+		if len(route.Spec.Path) > maxRoutePathLength {
+			return fmt.Errorf("route path exceeds the maximum length of %d characters", maxRoutePathLength)
+		}
+
 		if err := o.AdmissionCheck(route); err != nil {
 			return err
 		}
