@@ -11,13 +11,15 @@ import (
 
 	"k8s.io/apiserver/pkg/server/healthz"
 
+	"github.com/openshift/router/pkg/router/crl"
 	"github.com/openshift/router/pkg/router/metrics/probehttp"
 	templateplugin "github.com/openshift/router/pkg/router/template"
 )
 
 var (
-	errBackend      = fmt.Errorf("backend reported failure")
-	errShuttingDown = fmt.Errorf("process is terminating")
+	errBackend           = fmt.Errorf("backend reported failure")
+	errShuttingDown      = fmt.Errorf("process is terminating")
+	errCRLsNotDownloaded = fmt.Errorf("missing CRLs")
 )
 
 // ProcessRunning returns a healthz check that returns true as long as the provided
@@ -72,6 +74,25 @@ func ControllerLive() healthz.HealthChecker {
 		return nil
 	})
 
+}
+
+// CRLsUpdated returns a healthz check that fails until all CRLs that are
+// needed for client certificate verification have been downloaded at least
+// once.
+func CRLsUpdated() healthz.HealthChecker {
+	return crlsUpdatedCheck(crl.GetCRLsUpdated)
+}
+
+// crlsUpdatedCheck returns a healthz check that fails until crlsUpdated
+// returns true.  It allows the check to be tested without depending on the
+// global state in the crl package.
+func crlsUpdatedCheck(crlsUpdated func() bool) healthz.HealthChecker {
+	return healthz.NamedCheck("crls-updated", func(r *http.Request) error {
+		if !crlsUpdated() {
+			return errCRLsNotDownloaded
+		}
+		return nil
+	})
 }
 
 // ProxyProtocolHTTPBackendAvailable returns a healthz check that verifies a backend supporting
