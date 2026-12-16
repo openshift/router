@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -681,8 +682,9 @@ func TestDetectHAProxyVersionTransportFailures(t *testing.T) {
 }
 
 // TestResolveHAProxyVersion verifies that the version is read from the admin
-// socket if configured, failing if it cannot be read, and that it is unknown
-// otherwise, when HAProxy is managed via a reload script.
+// socket if configured, continuing with an unknown version if it cannot be
+// read, and that it is unknown otherwise, when HAProxy is managed via a reload
+// script.
 func TestResolveHAProxyVersion(t *testing.T) {
 	t.Run("embedded mode does not query haproxy", func(t *testing.T) {
 		logs := captureLogs(t)
@@ -717,15 +719,129 @@ func TestResolveHAProxyVersion(t *testing.T) {
 		}
 	})
 
-	t.Run("sidecar mode fails if the version cannot be read", func(t *testing.T) {
+	t.Run("sidecar mode continues with an unknown version if the reply cannot be parsed", func(t *testing.T) {
+		logs := captureLogs(t)
 		socket := haproxyVersionSocket(t)
-		serveHAProxyVersion(t, socket, "HAProxy version 3.4.8\n")
+		requests := serveHAProxyVersion(t, socket, "HAProxy version 3.4.8\n")
 
-		_, err := resolveHAProxyVersion(context.Background(), socket, 20*time.Millisecond, 10*time.Second)
-		if err == nil || !strings.Contains(err.Error(), "returned an unparseable version") {
-			t.Fatalf("expected an unparseable version error, got %v", err)
+		start := time.Now()
+		version, err := resolveHAProxyVersion(context.Background(), socket, 20*time.Millisecond, 10*time.Second)
+		elapsed := time.Since(start)
+
+		if err != nil {
+			t.Fatalf("expected to continue with an unknown version, got error: %v", err)
+		}
+		assertHAProxyVersionDetectionFailed(t, version)
+		// A malformed reply is not retried.
+		if got := requests.Load(); got != 1 {
+			t.Errorf("expected exactly 1 show version request, got %d", got)
+		}
+		if elapsed >= 5*time.Second {
+			t.Errorf("expected to continue right after the malformed reply, took %s", elapsed)
+		}
+		if countLogs(logs(), haproxyVersionFallbackWarning, `"socket"="`+socket+`"`, `"reason"="detection-failed"`, "returned an unparseable version") != 1 {
+			t.Errorf("expected the fallback warning to be logged once, got %q", logs())
 		}
 	})
+
+	t.Run("sidecar mode continues with an unknown version after the timeout", func(t *testing.T) {
+		logs := captureLogs(t)
+		socket := haproxyVersionSocket(t)
+		const timeout = 300 * time.Millisecond
+
+		start := time.Now()
+		version, err := resolveHAProxyVersion(context.Background(), socket, 20*time.Millisecond, timeout)
+		elapsed := time.Since(start)
+
+		if err != nil {
+			t.Fatalf("expected to continue with an unknown version, got error: %v", err)
+		}
+		assertHAProxyVersionDetectionFailed(t, version)
+		// Transport failures are retried until the timeout expires.
+		if retries := countLogs(logs(), "failed to read the HAProxy version, trying again"); retries < 2 {
+			t.Errorf("expected more than one attempt, got %d failed attempts logged", retries)
+		}
+		if elapsed < timeout {
+			t.Errorf("expected to retry until the %s timeout, took %s", timeout, elapsed)
+		}
+		if countLogs(logs(), haproxyVersionFallbackWarning, `"socket"="`+socket+`"`, `"reason"="detection-failed"`, "timed out after 300ms") != 1 {
+			t.Errorf("expected the fallback warning to be logged once, got %q", logs())
+		}
+	})
+
+	t.Run("stop requested while detecting the version is an error", func(t *testing.T) {
+		logs := captureLogs(t)
+		socket := haproxyVersionSocket(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(100*time.Millisecond, cancel)
+
+		start := time.Now()
+		version, err := resolveHAProxyVersion(ctx, socket, 20*time.Millisecond, time.Minute)
+		elapsed := time.Since(start)
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected a context cancelled error, got %v", err)
+		}
+		if version != (haproxyutil.HAProxyVersion{}) {
+			t.Errorf("expected the zero version on error, got %s", version)
+		}
+		if elapsed > 5*time.Second {
+			t.Errorf("expected to stop right after the context is cancelled, took %s", elapsed)
+		}
+		if countLogs(logs(), haproxyVersionFallbackWarning) != 0 {
+			t.Errorf("expected no fallback warning on a requested stop, got %q", logs())
+		}
+	})
+}
+
+// haproxyVersionFallbackWarning is the start of the warning logged when the
+// HAProxy version cannot be read from the configured socket.
+const haproxyVersionFallbackWarning = "WARNING: cannot read the HAProxy version, continuing with an unknown version"
+
+// assertHAProxyVersionDetectionFailed verifies that version is the unknown
+// version used when it cannot be read from the configured socket, which must
+// not opt out of the automatic SNI selection.
+func assertHAProxyVersionDetectionFailed(t *testing.T, version haproxyutil.HAProxyVersion) {
+	t.Helper()
+	if version.Known() || version.UnknownReason() != haproxyutil.UnknownVersionReasonDetectionFailed {
+		t.Errorf("expected an unknown version due to a failed detection, got %s", version)
+	}
+	if version.SupportsAutoSNIOptOut() {
+		t.Error("expected SupportsAutoSNIOptOut() to be false when the version detection failed")
+	}
+	if version.AutoSNIWithoutOptOut() {
+		t.Error("expected AutoSNIWithoutOptOut() to be false when the version detection failed")
+	}
+}
+
+// TestIsHAProxyVersionUnavailable verifies that the router continues with an
+// unknown version only when the configured socket did not yield a valid
+// version, and never once a stop was requested or for other errors.
+func TestIsHAProxyVersionUnavailable(t *testing.T) {
+	unavailable := &haproxyVersionUnavailableError{err: errors.New("timed out after 30s")}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	testCases := []struct {
+		name     string
+		ctx      context.Context
+		err      error
+		expected bool
+	}{
+		{name: "no error", ctx: context.Background(), err: nil, expected: false},
+		{name: "unavailable version", ctx: context.Background(), err: unavailable, expected: true},
+		{name: "wrapped unavailable version", ctx: context.Background(), err: fmt.Errorf("wrapped: %w", unavailable), expected: true},
+		{name: "unavailable version after a stop was requested", ctx: cancelled, err: unavailable, expected: false},
+		{name: "context cancelled", ctx: cancelled, err: fmt.Errorf("cannot read the HAProxy version: %w", context.Canceled), expected: false},
+		{name: "unrelated error", ctx: context.Background(), err: errors.New("unrelated"), expected: false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isHAProxyVersionUnavailable(tc.ctx, tc.err); got != tc.expected {
+				t.Errorf("expected %v, got %v", tc.expected, got)
+			}
+		})
+	}
 }
 
 // TestRouterConfigsHAProxyVersion verifies that the HAProxy version reaches

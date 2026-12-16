@@ -73,6 +73,14 @@ const (
 	// with the HAProxy admin socket, so there is no Runtime API to query when
 	// the router starts. This is the case when a reload script is used instead.
 	UnknownVersionReasonEmbedded UnknownVersionReason = "embedded"
+
+	// UnknownVersionReasonDetectionFailed means that the router is configured
+	// with the HAProxy admin socket, but the version could not be read from
+	// it when the router started: either HAProxy could not be reached within
+	// the detection timeout, or it replied with a version that cannot be
+	// parsed. The router then starts with an unknown version, which never
+	// enables capabilities that depend on the HAProxy version.
+	UnknownVersionReasonDetectionFailed UnknownVersionReason = "detection-failed"
 )
 
 // autoSNIOptOutMinVersion is the first HAProxy version where the router opts

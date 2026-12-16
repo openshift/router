@@ -65,9 +65,9 @@ const (
 	haproxyVersionDetectionInterval = time.Second
 
 	// haproxyVersionDetectionTimeout is the overall time, including all the
-	// attempts, given to read the HAProxy version when the router starts. The
-	// router does not start if the version cannot be read within this time,
-	// and its container is restarted.
+	// attempts, given to read the HAProxy version when the router starts. If
+	// the version cannot be read within this time, the router starts with an
+	// unknown HAProxy version.
 	haproxyVersionDetectionTimeout = 30 * time.Second
 )
 
@@ -1082,11 +1082,13 @@ func haproxyPidEmbedded() (int, error) {
 
 // resolveHAProxyVersion returns the version of the HAProxy instance managed by
 // the router. If the HAProxy admin unix socket of the sidecar is configured,
-// the version is read from it via detectHAProxyVersion, and an error means
-// that the router must not start: without the version, the router could only
-// guess the HAProxy capabilities, rendering options that an older HAProxy
-// refuses, or silently omitting the ones a newer HAProxy needs. The router
-// container is restarted instead.
+// the version is read from it via detectHAProxyVersion. If the socket does not
+// yield a valid version, a warning is logged and the version is reported as
+// unknown, with the UnknownVersionReasonDetectionFailed reason, instead of
+// guessing the HAProxy capabilities: the router then starts without opting
+// out of the automatic SNI selection, as it did before the HAProxy version was
+// detected. Any other error, including a stop requested while the version is
+// being detected, is returned, and the router does not start.
 //
 // Otherwise HAProxy is managed via a reload script, there is no Runtime API to
 // query when the router starts, and the version is reported as unknown. In
@@ -1101,6 +1103,11 @@ func resolveHAProxyVersion(ctx context.Context, adminUnixSocket string, interval
 		return version, nil
 	}
 	version, err := detectHAProxyVersion(ctx, adminUnixSocket, interval, timeout)
+	if isHAProxyVersionUnavailable(ctx, err) {
+		version := haproxyutil.NewUnknownHAProxyVersion(haproxyutil.UnknownVersionReasonDetectionFailed)
+		log.Info("WARNING: cannot read the HAProxy version, continuing with an unknown version; the router does not opt out of the automatic backend SNI selection, so re-encrypt routes may fail the backend certificate verification if HAProxy enables it", "socket", adminUnixSocket, "reason", version.UnknownReason(), "error", err.Error())
+		return version, nil
+	}
 	if err != nil {
 		return haproxyutil.HAProxyVersion{}, err
 	}
@@ -1112,14 +1119,46 @@ func resolveHAProxyVersion(ctx context.Context, adminUnixSocket string, interval
 	return version, nil
 }
 
+// isHAProxyVersionUnavailable reports whether err, returned by
+// detectHAProxyVersion, means that the configured HAProxy socket did not yield
+// a valid version, so that the router can start with an unknown version. It
+// is never the case once ctx is done, so that a stop requested while the
+// version is being detected still stops the router.
+func isHAProxyVersionUnavailable(ctx context.Context, err error) bool {
+	var unavailable *haproxyVersionUnavailableError
+	return ctx.Err() == nil && errors.As(err, &unavailable)
+}
+
+// haproxyVersionUnavailableError is returned by detectHAProxyVersion when the
+// configured HAProxy socket does not yield a valid version: either HAProxy
+// could not be reached within the detection timeout, or it replied with a
+// version that cannot be parsed. Other errors, including a cancellation of the
+// context, e.g. because a stop was requested, are never wrapped in it.
+type haproxyVersionUnavailableError struct {
+	err error
+}
+
+// Error returns the message of the underlying error.
+func (e *haproxyVersionUnavailableError) Error() string {
+	return e.err.Error()
+}
+
+// Unwrap returns the underlying error.
+func (e *haproxyVersionUnavailableError) Unwrap() error {
+	return e.err
+}
+
 // detectHAProxyVersion reads the HAProxy version via the "show version"
 // Runtime API command sent to unixSocket, usually the master socket of the
 // HAProxy sidecar. Failures to talk to HAProxy are retried every interval,
 // until the overall timeout expires or ctx is cancelled; the timeout also
 // interrupts an ongoing attempt. A reply that cannot be parsed is an error
-// straight away, since a responsive HAProxy always replies the same.
+// straight away, since a responsive HAProxy always replies the same. Both the
+// expired timeout and a reply that cannot be parsed are reported as a
+// haproxyVersionUnavailableError; a cancellation of ctx is not.
 func detectHAProxyVersion(ctx context.Context, unixSocket string, interval, timeout time.Duration) (haproxyutil.HAProxyVersion, error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("timed out after %s", timeout))
+	timeoutCause := fmt.Errorf("timed out after %s", timeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, timeoutCause)
 	defer cancel()
 
 	var version haproxyutil.HAProxyVersion
@@ -1134,17 +1173,22 @@ func detectHAProxyVersion(ctx context.Context, unixSocket string, interval, time
 		reply = strings.TrimSpace(reply)
 		core, err := haproxyutil.ParseVersion(reply)
 		if err != nil {
-			// Failing on a version that cannot be parsed, e.g. a development
-			// build, is intended: guessing its capabilities could either
-			// render options it refuses, or silently bring back the re-encrypt
-			// failures that the automatic SNI opt-out avoids.
-			return false, fmt.Errorf("HAProxy at %q returned an unparseable version: %w", unixSocket, err)
+			// A version that cannot be parsed, e.g. a development build, is
+			// not retried, and its capabilities are not guessed: guessing
+			// could either render options it refuses, or silently bring back
+			// the re-encrypt failures that the automatic SNI opt-out avoids.
+			return false, &haproxyVersionUnavailableError{err: fmt.Errorf("HAProxy at %q returned an unparseable version: %w", unixSocket, err)}
 		}
 		version = haproxyutil.NewDetectedHAProxyVersion(core, reply)
 		return true, nil
 	})
 	if wait.Interrupted(err) {
-		return haproxyutil.HAProxyVersion{}, fmt.Errorf("cannot read the HAProxy version from %q: %w; last error: %w", unixSocket, context.Cause(ctx), lastErr)
+		cause := context.Cause(ctx)
+		interruptedErr := fmt.Errorf("cannot read the HAProxy version from %q: %w; last error: %w", unixSocket, cause, lastErr)
+		if errors.Is(cause, timeoutCause) {
+			return haproxyutil.HAProxyVersion{}, &haproxyVersionUnavailableError{err: interruptedErr}
+		}
+		return haproxyutil.HAProxyVersion{}, interruptedErr
 	}
 	return version, err
 }
