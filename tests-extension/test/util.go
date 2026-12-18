@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1839,13 +1840,147 @@ func CheckDcmUpEndpoints(oc *exutil.CLI, routerPod, stateCmd string, replicas in
 	return currentStates
 }
 
+// EnsureHaproxyBackendsBalance waits until the running HAProxy instance reports
+// the expected balance algorithm for every backend in the same stats response.
+// Unlike haproxy.config, runtime stats cannot show an algorithm before HAProxy
+// has loaded it. Each query is bounded by both its own and the overall deadline.
+func EnsureHaproxyBackendsBalance(oc *exutil.CLI, routerPod, algorithm string, backends ...string) {
+	var lastErr error
+	waitErr := wait.PollUntilContextTimeout(context.Background(), 2*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		queryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		stats, stderr, err := runOcCommandWithContextOutputs(queryCtx, oc.AsAdmin().WithoutNamespace().Run("exec").Args(
+			"-n", "openshift-ingress", routerPod, "--", "bash", "-c",
+			`set -o pipefail; printf 'show stat\n' | socat stdio /var/lib/haproxy/run/haproxy.sock`))
+		if err != nil {
+			lastErr = fmt.Errorf("failed to read HAProxy runtime stats: %w; stderr: %s", err, stderr)
+		} else {
+			lastErr = checkHaproxyBackendsBalance(stats, algorithm, backends)
+		}
+		if lastErr != nil {
+			Logf("waiting for HAProxy backends %v to use %s on router %s: %v", backends, algorithm, routerPod, lastErr)
+			return false, nil
+		}
+		return true, nil
+	})
+	compat_otp.AssertWaitPollNoErr(waitErr, fmt.Sprintf(
+		"HAProxy backends %v did not apply %s on router %s; last observation: %v", backends, algorithm, routerPod, lastErr))
+	Logf("HAProxy backends %v are using %s on router %s", backends, algorithm, routerPod)
+}
+
+// checkHaproxyBackendsBalance checks exact BACKEND rows in a show stat CSV reply.
+// Resolve columns by name so additional stats fields do not change their meaning.
+func checkHaproxyBackendsBalance(stats, algorithm string, backends []string) error {
+	if len(backends) == 0 {
+		return fmt.Errorf("no HAProxy backends specified")
+	}
+	records, err := csv.NewReader(strings.NewReader(strings.TrimSpace(stats))).ReadAll()
+	if err != nil {
+		return fmt.Errorf("invalid HAProxy stats CSV: %w", err)
+	}
+	if len(records) == 0 {
+		return fmt.Errorf("empty HAProxy stats reply")
+	}
+	header := records[0]
+	header[0] = strings.TrimSpace(strings.TrimPrefix(header[0], "#"))
+	pxname := slices.Index(header, "pxname")
+	svname := slices.Index(header, "svname")
+	algo := slices.Index(header, "algo")
+	if pxname < 0 || svname < 0 || algo < 0 {
+		return fmt.Errorf("HAProxy stats header is missing pxname, svname, or algo: %v", header)
+	}
+	algorithms := make(map[string]string)
+	for _, record := range records[1:] {
+		if record[svname] == "BACKEND" {
+			algorithms[record[pxname]] = record[algo]
+		}
+	}
+	for _, backend := range backends {
+		current, found := algorithms[backend]
+		if !found {
+			return fmt.Errorf("HAProxy runtime stats have no BACKEND row for %s", backend)
+		}
+		if current != algorithm {
+			return fmt.Errorf("HAProxy backend %s is using %q, want %q", backend, current, algorithm)
+		}
+	}
+	return nil
+}
+
+// RouterReloadCount returns the number of full router reloads logged by the
+// given router pod. The log read is bounded by ctx and returns an error if the
+// command fails or the context expires.
+func RouterReloadCount(ctx context.Context, oc *exutil.CLI, routerPod string) (int, error) {
+	log, err := runOcCommandWithContext(ctx, oc.AsAdmin().WithoutNamespace().Run("logs").Args("-n", "openshift-ingress", routerPod))
+	if err != nil {
+		return 0, fmt.Errorf("failed to read logs from router pod %s: %w", routerPod, err)
+	}
+	return strings.Count(log, `"msg"="router reloaded"`), nil
+}
+
+// WaitForRouterReloadCountStable waits until the full-router reload count has
+// not changed for stableFor and returns the settled count. Call it before
+// asserting that a later operation does not reload the router so a reload from
+// an earlier step is not mistaken for one caused by the operation. A router pod
+// logs at least one full reload when it renders its initial configuration, so a
+// zero baseline is rejected: it means RouterReloadCount no longer matches the
+// router reload log message and the no-reload assertions would pass vacuously.
+func WaitForRouterReloadCountStable(oc *exutil.CLI, routerPod string, stableFor, timeout time.Duration) int {
+	var (
+		lastCount   = -1
+		lastChange  = time.Now()
+		stableCount int
+	)
+	err := wait.PollUntilContextTimeout(context.Background(), 2*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
+		count, err := RouterReloadCount(ctx, oc, routerPod)
+		if err != nil {
+			return false, err
+		}
+		stableCount = count
+		if stableCount != lastCount {
+			lastCount = stableCount
+			lastChange = time.Now()
+			return false, nil
+		}
+		return time.Since(lastChange) >= stableFor, nil
+	})
+	compat_otp.AssertWaitPollNoErr(err, "router reload count did not stabilize")
+	o.Expect(stableCount).To(o.BeNumerically(">", 0),
+		"router %s logged no full reload before the baseline; RouterReloadCount may no longer match the router reload log message, which would make the no-reload assertions pass vacuously", routerPod)
+	Logf("router %s full-reload count stabilized at %d", routerPod, stableCount)
+	return stableCount
+}
+
+// CheckNoRouterReload fails if the router performs a full reload during
+// duration. DCM must add dynamic servers without re-rendering haproxy.config,
+// so any reload after the baseline indicates the static configuration path was
+// taken instead. Each log read has its own ten-second deadline, so a read
+// started near the end of the observation window can finish without being
+// cancelled merely because that window elapsed.
+func CheckNoRouterReload(oc *exutil.CLI, routerPod string, initialReloads int, duration time.Duration) {
+	o.Consistently(func() (int, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		count, err := RouterReloadCount(ctx, oc, routerPod)
+		if err == nil && count != initialReloads {
+			// Capture the fallback reason before cleanup deletes the router.
+			// Use the same deadline so diagnostics cannot stall the assertion.
+			log, logErr := runOcCommandWithContext(ctx, oc.AsAdmin().WithoutNamespace().Run("logs").Args("-n", "openshift-ingress", routerPod, "--timestamps"))
+			Logf("router %s reloaded after the baseline: initial=%d current=%d; router logs (read error: %v):\n%s", routerPod, initialReloads, count, logErr, log)
+		}
+		return count, err
+	}, duration, 2*time.Second).Should(o.Equal(initialReloads),
+		"the router performed a full reload after the backend change; DCM should update dynamic servers without reloading")
+}
+
 // CheckRouterReloadedLogs verifies whether DCM handled an endpoint change
 // without an unnecessary full router reload and returns the current reload count.
 func CheckRouterReloadedLogs(oc *exutil.CLI, routerPod string, initialReloads int, initialStates, currentStates string) int {
 	newStaticEndpoint := isNewStaticEndpointAdded(oc, routerPod, initialStates, currentStates)
-	log, err := oc.AsAdmin().WithoutNamespace().Run("logs").Args("-n", "openshift-ingress", routerPod).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	currentReloads, err := RouterReloadCount(ctx, oc, routerPod)
 	o.Expect(err).NotTo(o.HaveOccurred(), "failed to read router logs")
-	currentReloads := strings.Count(log, `"msg"="router reloaded"`)
 	Logf("DCM reload check: newStaticEndpoint=%v initialReloads=%d currentReloads=%d", newStaticEndpoint, initialReloads, currentReloads)
 	if newStaticEndpoint {
 		// A new non-dynamic server can only appear after the router re-rendered its
