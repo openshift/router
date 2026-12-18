@@ -11,6 +11,7 @@ import (
 
 	v1 "github.com/openshift/api/route/v1"
 	templaterouter "github.com/openshift/router/pkg/router/template"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 )
 
 // BackendServerState indicates the state for a haproxy backend server.
@@ -89,6 +90,25 @@ type Backend struct {
 	servers map[string]*backendServer
 
 	client HAProxyClient
+}
+
+// serverOptions are the settings of the config manager that apply to every
+// server it adds to HAProxy. They are fixed when the config manager is created.
+type serverOptions struct {
+	// workingDir is the router's working directory, where the destination CA
+	// certificates of the routes are written.
+	workingDir string
+
+	// defaultDestinationCA is the path to the CA certificate file used to
+	// verify the server certificates of re-encrypt routes when no
+	// route-specific destination CA is configured.
+	defaultDestinationCA string
+
+	// haproxyVersion is the version of the HAProxy instance managed by the
+	// router, detected once when the router starts. It is the same version
+	// used to render the configuration file, so that dynamically added servers
+	// are configured the same way as the ones in the file.
+	haproxyVersion haproxyutil.HAProxyVersion
 }
 
 // backendServer is internally used for managing a haproxy backend server.
@@ -306,8 +326,8 @@ func (b *Backend) FindServer(id string) (*backendServer, error) {
 // AddServer dynamically adds a new backend server. It detects if the server already exists, and if so tries to remove it.
 // It returns a failure in case HAProxy refuses to dynamically add the server for any reason, or if the existing server
 // cannot be removed, e.g., it still have active or steady and established connection(s) to its backend server endpoint.
-func (b *Backend) AddServer(cfg *templaterouter.ServiceAliasConfig, svc *templaterouter.ServiceUnit, ep templaterouter.Endpoint, workingDir, defaultDestinationCA string) error {
-	if err := b.innerAddServer(cfg, svc, ep, workingDir, defaultDestinationCA); err != nil {
+func (b *Backend) AddServer(cfg *templaterouter.ServiceAliasConfig, svc *templaterouter.ServiceUnit, ep templaterouter.Endpoint, opts serverOptions) error {
+	if err := b.innerAddServer(cfg, svc, ep, opts); err != nil {
 		if !errors.Is(err, ErrServerAlreadyExists) {
 			return err
 		}
@@ -317,7 +337,7 @@ func (b *Backend) AddServer(cfg *templaterouter.ServiceAliasConfig, svc *templat
 			// No way, need to fail which will ask for a fork-and-reload. This will leave the existing connections in the old process.
 			return err
 		}
-		if err := b.innerAddServer(cfg, svc, ep, workingDir, defaultDestinationCA); err != nil {
+		if err := b.innerAddServer(cfg, svc, ep, opts); err != nil {
 			return err
 		}
 	}
@@ -331,12 +351,12 @@ func (b *Backend) AddServer(cfg *templaterouter.ServiceAliasConfig, svc *templat
 }
 
 // UpdateServer dynamically updates the backend server with new address and weight.
-func (b *Backend) UpdateServer(cfg *templaterouter.ServiceAliasConfig, svc *templaterouter.ServiceUnit, oldEP, newEP templaterouter.Endpoint, isPassthrough bool, workingDir, defaultDestinationCA string) (added bool, err error) {
+func (b *Backend) UpdateServer(cfg *templaterouter.ServiceAliasConfig, svc *templaterouter.ServiceUnit, oldEP, newEP templaterouter.Endpoint, isPassthrough bool, opts serverOptions) (added bool, err error) {
 	oldIsH2 := isH2C(oldEP.AppProtocol)
 	newIsH2 := isH2C(newEP.AppProtocol)
 	if oldIsH2 != newIsH2 || oldEP.VerifyHostname != newEP.VerifyHostname {
 		// changes require to remove+add endpoints, an error is returned in case this cannot be done, e.g., existing connections
-		return true, b.ReplaceServer(cfg, svc, oldEP, newEP, workingDir, defaultDestinationCA)
+		return true, b.ReplaceServer(cfg, svc, oldEP, newEP, opts)
 	}
 
 	// changes that can be applied in the running server
@@ -371,7 +391,7 @@ func (b *Backend) UpdateServerWeight(oldEP, newEP templaterouter.Endpoint, isPas
 // Note that a failure adding the backend server should result in the server being missed in the configuration,
 // which would cause an outage until HAProxy is reloaded, because of that this method returns an error if trying
 // to replace the only server from a backend.
-func (b *Backend) ReplaceServer(cfg *templaterouter.ServiceAliasConfig, svc *templaterouter.ServiceUnit, oldEP, newEP templaterouter.Endpoint, workingDir, defaultDestinationCA string) error {
+func (b *Backend) ReplaceServer(cfg *templaterouter.ServiceAliasConfig, svc *templaterouter.ServiceUnit, oldEP, newEP templaterouter.Endpoint, opts serverOptions) error {
 	count, err := b.innerServerCount()
 	if err != nil {
 		return err
@@ -388,7 +408,7 @@ func (b *Backend) ReplaceServer(cfg *templaterouter.ServiceAliasConfig, svc *tem
 		}
 		return err
 	}
-	if err := b.innerAddServer(cfg, svc, newEP, workingDir, defaultDestinationCA); err != nil {
+	if err := b.innerAddServer(cfg, svc, newEP, opts); err != nil {
 		return err
 	}
 	return b.innerSetServerState(newEP, true)
@@ -424,7 +444,7 @@ func (b *Backend) DeleteServer(ep templaterouter.Endpoint) (removed bool, err er
 	return true, nil
 }
 
-func (b *Backend) innerAddServer(cfg *templaterouter.ServiceAliasConfig, svc *templaterouter.ServiceUnit, ep templaterouter.Endpoint, workingDir, defaultDestinationCA string) error {
+func (b *Backend) innerAddServer(cfg *templaterouter.ServiceAliasConfig, svc *templaterouter.ServiceUnit, ep templaterouter.Endpoint, opts serverOptions) error {
 	// This should always follow the template, changes here should be reflected there, both regular and passthrough backends
 	//
 	// TODO: either read this configuration from the template, or instead make the template read from here.
@@ -445,11 +465,17 @@ func (b *Backend) innerAddServer(cfg *templaterouter.ServiceAliasConfig, svc *te
 			cmd += " verifyhost " + svc.Hostname
 		}
 		if cert := cfg.Certificates[cfg.Host+"_pod"]; len(cert.Contents) > 0 {
-			cmd += " verify required ca-file " + path.Join(workingDir, "router/cacerts", cert.ID+".pem")
-		} else if len(defaultDestinationCA) > 0 {
-			cmd += " verify required ca-file " + defaultDestinationCA
+			cmd += " verify required ca-file " + path.Join(opts.workingDir, "router/cacerts", cert.ID+".pem")
+		} else if len(opts.defaultDestinationCA) > 0 {
+			cmd += " verify required ca-file " + opts.defaultDestinationCA
 		} else {
 			cmd += " verify none"
+		}
+		// Opt out of the automatic SNI selection, which would send the route hostname as the backend SNI and
+		// make HAProxy verify the backend certificate against it. no-check-sni-auto does the same for health
+		// checks, defensively. Keep in sync with the template, which uses the same gate.
+		if opts.haproxyVersion.SupportsAutoSNIOptOut() {
+			cmd += " no-sni-auto no-check-sni-auto"
 		}
 		cmd += " check-ssl"
 	case "", v1.TLSTerminationEdge:

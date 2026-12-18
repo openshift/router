@@ -20,6 +20,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/apis/apiserver"
 	"k8s.io/apiserver/pkg/authentication/authenticatorfactory"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
@@ -46,6 +47,7 @@ import (
 	"github.com/openshift/router/pkg/router/shutdown"
 	templateplugin "github.com/openshift/router/pkg/router/template"
 	haproxyconfigmanager "github.com/openshift/router/pkg/router/template/configmanager/haproxy"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 	"github.com/openshift/router/pkg/router/writerlease"
 	"github.com/openshift/router/pkg/version"
 )
@@ -56,6 +58,18 @@ const defaultReloadInterval = 5
 // defaultCommitInterval is how often (in seconds) to commit the "in-memory"
 // router changes made using the dynamic configuration manager.
 const defaultCommitInterval = 60 * 60
+
+const (
+	// haproxyVersionDetectionInterval is how long to wait before trying again
+	// to read the HAProxy version, after a failure to talk to HAProxy.
+	haproxyVersionDetectionInterval = time.Second
+
+	// haproxyVersionDetectionTimeout is the overall time, including all the
+	// attempts, given to read the HAProxy version when the router starts. If
+	// the version cannot be read within this time, the router starts with an
+	// unknown HAProxy version.
+	haproxyVersionDetectionTimeout = 30 * time.Second
+)
 
 var routerLong = heredoc.Doc(`
 	Start a router
@@ -585,7 +599,9 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 
 	var reloadCallbacks []func()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// The context is cancelled as soon as a stop is requested, also while the
+	// router is still starting, e.g. while it waits for the HAProxy version.
+	ctx, cancel := context.WithCancel(wait.ContextForChannel(stopCh))
 	defer cancel()
 
 	adminSocketURL := &url.URL{Scheme: "unix", Path: "/var/lib/haproxy/run/haproxy.sock"}
@@ -761,17 +777,17 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 		return err
 	}
 
+	// The HAProxy version is detected only once, and before the first
+	// configuration is rendered and the first server is added via the
+	// Runtime API, so both share the same version and capabilities.
+	haproxyVersion, err := resolveHAProxyVersion(ctx, o.HAProxyAdminUnixSocket, haproxyVersionDetectionInterval, haproxyVersionDetectionTimeout)
+	if err != nil {
+		return err
+	}
+
 	var cfgManager templateplugin.ConfigManager
 	if o.UseHAProxyConfigManager {
-		cmopts := templateplugin.ConfigManagerOptions{
-			ConnectionInfo:        adminSocketURL.String(),
-			CommitInterval:        o.CommitInterval,
-			WildcardRoutesAllowed: o.AllowWildcardRoutes,
-			ExtendedValidation:    o.ExtendedValidation,
-			WorkingDir:            o.WorkingDir,
-			DefaultDestinationCA:  o.DefaultDestinationCAPath,
-		}
-		cfgManager = haproxyconfigmanager.NewHAProxyConfigManager(cmopts)
+		cfgManager = haproxyconfigmanager.NewHAProxyConfigManager(o.configManagerOptions(adminSocketURL.String(), haproxyVersion))
 	}
 
 	statsUsername, statsPassword, err := getStatsAuth(o.StatsUsernameFile, o.StatsPasswordFile, o.StatsUsername, o.StatsPassword)
@@ -781,35 +797,7 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 
 	secretManager := controller.NewSharedSecretManager(kc, nil)
 
-	pluginCfg := templateplugin.TemplatePluginConfig{
-		AppCtx:                        ctx,
-		WorkingDir:                    o.WorkingDir,
-		TemplatePath:                  o.TemplateFile,
-		ReloadScriptPath:              o.ReloadScript,
-		HAProxyAdminUnixSocketPath:    o.HAProxyAdminUnixSocket,
-		ReloadInterval:                o.ReloadInterval,
-		ReloadCallbacks:               reloadCallbacks,
-		DefaultCertificate:            o.DefaultCertificate,
-		DefaultCertificatePath:        o.DefaultCertificatePath,
-		DefaultCertificateDir:         o.DefaultCertificateDir,
-		DefaultDestinationCAPath:      o.DefaultDestinationCAPath,
-		StatsPort:                     statsPort,
-		StatsUsername:                 statsUsername,
-		StatsPassword:                 statsPassword,
-		BindPortsAfterSync:            o.BindPortsAfterSync,
-		IncludeUDP:                    o.RouterSelection.IncludeUDP,
-		AllowWildcardRoutes:           o.RouterSelection.AllowWildcardRoutes,
-		MaxConnections:                o.MaxConnections,
-		Ciphers:                       o.Ciphers,
-		StrictSNI:                     o.StrictSNI,
-		DynamicConfigManager:          cfgManager,
-		CaptureHTTPRequestHeaders:     o.CaptureHTTPRequestHeaders,
-		CaptureHTTPResponseHeaders:    o.CaptureHTTPResponseHeaders,
-		CaptureHTTPCookie:             o.CaptureHTTPCookie,
-		HTTPHeaderNameCaseAdjustments: o.HTTPHeaderNameCaseAdjustments,
-		HTTPResponseHeaders:           o.HTTPResponseHeaders,
-		HTTPRequestHeaders:            o.HTTPRequestHeaders,
-	}
+	pluginCfg := o.templatePluginConfig(ctx, reloadCallbacks, statsPort, statsUsername, statsPassword, cfgManager, haproxyVersion)
 
 	svcFetcher := templateplugin.NewListWatchServiceLookup(kc.CoreV1(), o.ResyncInterval, o.Namespace)
 	templatePlugin, err := templateplugin.NewTemplatePlugin(pluginCfg, svcFetcher)
@@ -868,6 +856,56 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 	// wait one second to let any remaining actions settle
 	time.Sleep(time.Second)
 	return nil
+}
+
+// configManagerOptions returns the options of the HAProxy dynamic config
+// manager, which talks to HAProxy via connectionInfo. haproxyVersion must be
+// the same version given to the template plugin.
+func (o *TemplateRouterOptions) configManagerOptions(connectionInfo string, haproxyVersion haproxyutil.HAProxyVersion) templateplugin.ConfigManagerOptions {
+	return templateplugin.ConfigManagerOptions{
+		ConnectionInfo:        connectionInfo,
+		CommitInterval:        o.CommitInterval,
+		WildcardRoutesAllowed: o.AllowWildcardRoutes,
+		ExtendedValidation:    o.ExtendedValidation,
+		WorkingDir:            o.WorkingDir,
+		DefaultDestinationCA:  o.DefaultDestinationCAPath,
+		HAProxyVersion:        haproxyVersion,
+	}
+}
+
+// templatePluginConfig returns the configuration of the template plugin.
+// haproxyVersion must be the same version given to the dynamic config manager.
+func (o *TemplateRouterOptions) templatePluginConfig(ctx context.Context, reloadCallbacks []func(), statsPort int, statsUsername, statsPassword string, cfgManager templateplugin.ConfigManager, haproxyVersion haproxyutil.HAProxyVersion) templateplugin.TemplatePluginConfig {
+	return templateplugin.TemplatePluginConfig{
+		AppCtx:                        ctx,
+		WorkingDir:                    o.WorkingDir,
+		TemplatePath:                  o.TemplateFile,
+		ReloadScriptPath:              o.ReloadScript,
+		HAProxyAdminUnixSocketPath:    o.HAProxyAdminUnixSocket,
+		ReloadInterval:                o.ReloadInterval,
+		ReloadCallbacks:               reloadCallbacks,
+		DefaultCertificate:            o.DefaultCertificate,
+		DefaultCertificatePath:        o.DefaultCertificatePath,
+		DefaultCertificateDir:         o.DefaultCertificateDir,
+		DefaultDestinationCAPath:      o.DefaultDestinationCAPath,
+		StatsPort:                     statsPort,
+		StatsUsername:                 statsUsername,
+		StatsPassword:                 statsPassword,
+		BindPortsAfterSync:            o.BindPortsAfterSync,
+		IncludeUDP:                    o.RouterSelection.IncludeUDP,
+		AllowWildcardRoutes:           o.RouterSelection.AllowWildcardRoutes,
+		MaxConnections:                o.MaxConnections,
+		Ciphers:                       o.Ciphers,
+		StrictSNI:                     o.StrictSNI,
+		DynamicConfigManager:          cfgManager,
+		CaptureHTTPRequestHeaders:     o.CaptureHTTPRequestHeaders,
+		CaptureHTTPResponseHeaders:    o.CaptureHTTPResponseHeaders,
+		CaptureHTTPCookie:             o.CaptureHTTPCookie,
+		HTTPHeaderNameCaseAdjustments: o.HTTPHeaderNameCaseAdjustments,
+		HTTPResponseHeaders:           o.HTTPResponseHeaders,
+		HTTPRequestHeaders:            o.HTTPRequestHeaders,
+		HAProxyVersion:                haproxyVersion,
+	}
 }
 
 // makeTLSConfig checks whether metrics TLS is configured and
@@ -1040,6 +1078,119 @@ func haproxyPidEmbedded() (int, error) {
 		return 0, fmt.Errorf("can't parse haproxy pid file: %s", err)
 	}
 	return value, nil
+}
+
+// resolveHAProxyVersion returns the version of the HAProxy instance managed by
+// the router. If the HAProxy admin unix socket of the sidecar is configured,
+// the version is read from it via detectHAProxyVersion. If the socket does not
+// yield a valid version, a warning is logged and the version is reported as
+// unknown, with the UnknownVersionReasonDetectionFailed reason, instead of
+// guessing the HAProxy capabilities: the router then starts without opting
+// out of the automatic SNI selection, as it did before the HAProxy version was
+// detected. Any other error, including a stop requested while the version is
+// being detected, is returned, and the router does not start.
+//
+// Otherwise HAProxy is managed via a reload script, there is no Runtime API to
+// query when the router starts, and the version is reported as unknown. In
+// this case the router never opts out of the automatic SNI selection, so a
+// custom setup running HAProxy 3.3 or newer via a reload script needs a
+// configuration template that opts out by itself, or re-encrypt routes may
+// fail the backend certificate verification.
+func resolveHAProxyVersion(ctx context.Context, adminUnixSocket string, interval, timeout time.Duration) (haproxyutil.HAProxyVersion, error) {
+	if len(adminUnixSocket) == 0 {
+		version := haproxyutil.NewUnknownHAProxyVersion(haproxyutil.UnknownVersionReasonEmbedded)
+		log.Info("HAProxy version is unknown", "reason", version.UnknownReason())
+		return version, nil
+	}
+	version, err := detectHAProxyVersion(ctx, adminUnixSocket, interval, timeout)
+	if isHAProxyVersionUnavailable(ctx, err) {
+		version := haproxyutil.NewUnknownHAProxyVersion(haproxyutil.UnknownVersionReasonDetectionFailed)
+		log.Info("WARNING: cannot read the HAProxy version, continuing with an unknown version; the router does not opt out of the automatic backend SNI selection, so re-encrypt routes may fail the backend certificate verification if HAProxy enables it", "socket", adminUnixSocket, "reason", version.UnknownReason(), "error", err.Error())
+		return version, nil
+	}
+	if err != nil {
+		return haproxyutil.HAProxyVersion{}, err
+	}
+	core, _ := version.Core()
+	log.Info("detected HAProxy version", "version", version.Full(), "core", core.String(), "autoSNIOptOut", version.SupportsAutoSNIOptOut())
+	if version.AutoSNIWithoutOptOut() {
+		log.Info("WARNING: this HAProxy version enables the automatic backend SNI selection by default, but the router only opts out of it starting with HAProxy 3.4.0; re-encrypt routes may fail the backend certificate verification", "version", version.Full())
+	}
+	return version, nil
+}
+
+// isHAProxyVersionUnavailable reports whether err, returned by
+// detectHAProxyVersion, means that the configured HAProxy socket did not yield
+// a valid version, so that the router can start with an unknown version. It
+// is never the case once ctx is done, so that a stop requested while the
+// version is being detected still stops the router.
+func isHAProxyVersionUnavailable(ctx context.Context, err error) bool {
+	var unavailable *haproxyVersionUnavailableError
+	return ctx.Err() == nil && errors.As(err, &unavailable)
+}
+
+// haproxyVersionUnavailableError is returned by detectHAProxyVersion when the
+// configured HAProxy socket does not yield a valid version: either HAProxy
+// could not be reached within the detection timeout, or it replied with a
+// version that cannot be parsed. Other errors, including a cancellation of the
+// context, e.g. because a stop was requested, are never wrapped in it.
+type haproxyVersionUnavailableError struct {
+	err error
+}
+
+// Error returns the message of the underlying error.
+func (e *haproxyVersionUnavailableError) Error() string {
+	return e.err.Error()
+}
+
+// Unwrap returns the underlying error.
+func (e *haproxyVersionUnavailableError) Unwrap() error {
+	return e.err
+}
+
+// detectHAProxyVersion reads the HAProxy version via the "show version"
+// Runtime API command sent to unixSocket, usually the master socket of the
+// HAProxy sidecar. Failures to talk to HAProxy are retried every interval,
+// until the overall timeout expires or ctx is cancelled; the timeout also
+// interrupts an ongoing attempt. A reply that cannot be parsed is an error
+// straight away, since a responsive HAProxy always replies the same. Both the
+// expired timeout and a reply that cannot be parsed are reported as a
+// haproxyVersionUnavailableError; a cancellation of ctx is not.
+func detectHAProxyVersion(ctx context.Context, unixSocket string, interval, timeout time.Duration) (haproxyutil.HAProxyVersion, error) {
+	timeoutCause := fmt.Errorf("timed out after %s", timeout)
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, timeoutCause)
+	defer cancel()
+
+	var version haproxyutil.HAProxyVersion
+	var lastErr error
+	err := wait.PollUntilContextCancel(ctx, interval, true, func(ctx context.Context) (bool, error) {
+		reply, err := client.RunCommand(ctx, "unix://"+unixSocket, "show version", client.ClientOpts{})
+		if err != nil {
+			lastErr = err
+			log.V(2).Info("failed to read the HAProxy version, trying again", "socket", unixSocket, "error", err.Error())
+			return false, nil
+		}
+		reply = strings.TrimSpace(reply)
+		core, err := haproxyutil.ParseVersion(reply)
+		if err != nil {
+			// A version that cannot be parsed, e.g. a development build, is
+			// not retried, and its capabilities are not guessed: guessing
+			// could either render options it refuses, or silently bring back
+			// the re-encrypt failures that the automatic SNI opt-out avoids.
+			return false, &haproxyVersionUnavailableError{err: fmt.Errorf("HAProxy at %q returned an unparseable version: %w", unixSocket, err)}
+		}
+		version = haproxyutil.NewDetectedHAProxyVersion(core, reply)
+		return true, nil
+	})
+	if wait.Interrupted(err) {
+		cause := context.Cause(ctx)
+		interruptedErr := fmt.Errorf("cannot read the HAProxy version from %q: %w; last error: %w", unixSocket, cause, lastErr)
+		if errors.Is(cause, timeoutCause) {
+			return haproxyutil.HAProxyVersion{}, &haproxyVersionUnavailableError{err: interruptedErr}
+		}
+		return haproxyutil.HAProxyVersion{}, interruptedErr
+	}
+	return version, err
 }
 
 func haproxyPidSidecar(ctx context.Context, unixSocket string) func() (int, error) {
