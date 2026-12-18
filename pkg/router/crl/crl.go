@@ -31,8 +31,6 @@ const (
 	crlFallbackTime = 5 * time.Minute
 	// errorBackoffTime is how long to wait before retrying if a generic error happens during CRL refresh.
 	errorBackoffTime = 5 * time.Minute
-	// mtlsBaseDirectory is the directory where all crl temp directories and symlinks will live.
-	mtlsBaseDirectory = "/var/lib/haproxy/mtls"
 	// crlBasename is the name of the crl file
 	crlBasename = "crls.pem"
 	// caBundleBasename is the name of the CA bundle file copied from the CA bundle configmap.
@@ -57,6 +55,9 @@ DPfV3SE277EvsrsGFYIsxWgXskITjzb9no9fnodd/jG46tw=
 )
 
 var (
+	// mtlsBaseDirectory is the directory where all crl temp directories and symlinks will live. It is a variable
+	// rather than a constant so that unit tests can override it.
+	mtlsBaseDirectory = "/var/lib/haproxy/mtls"
 	// mtlsLatestSymlink is the fully qualified path to the symlink used in the template.
 	mtlsLatestSymlink = filepath.Join(mtlsBaseDirectory, "latest")
 	// mtlsNextSymlink is the fully qualified path to the staging symlink, used to atomically replace the existing
@@ -92,13 +93,9 @@ func InitMTLSDirectory(caBundleFilename string) error {
 	if err := os.WriteFile(filepath.Join(stagingDirectory, crlBasename), []byte(dummyCRL), crlFilePermissions); err != nil {
 		return err
 	}
-	// At any time other than startup, we need to be careful overwrite the previous mtlsLatestSymlink in an atomic way,
-	// but at initialization, mtlsLatestSymlink shouldn't exist yet, so it should be safe to just directly create the
-	// symlink.
-	if err := os.Symlink(stagingDirectory, mtlsLatestSymlink); err != nil {
-		return err
-	}
-	return nil
+	// mtlsLatestSymlink may already exist at startup if mtlsBaseDirectory is on a volume that outlives the container,
+	// such as an emptyDir, and the router container was restarted.  Replace it rather than assuming it is absent.
+	return updateLatestSymlink(stagingDirectory)
 }
 
 // CABundleHasCRLs returns true if any of the certificates in caBundleFilename specify a CRL distribution point.
@@ -238,11 +235,17 @@ func commitCACRLUpdate(stagingDirectory, caBundleFilename string, stagingCRLUpda
 		}
 	}
 
+	return updateLatestSymlink(stagingDirectory)
+}
+
+// updateLatestSymlink atomically points mtlsLatestSymlink at stagingDirectory, replacing mtlsLatestSymlink if it
+// already exists. Returns an error if any of the file operations fail.
+func updateLatestSymlink(stagingDirectory string) error {
 	// os.Symlink() will return an error if a file exists with the same name, so to avoid that, create a symlink with a
 	// temporary name, then use os.Rename() to replace any existing file with the name we actually want.
 
-	// Remove the staging symlink if it exists. It should not exist at all if the last commitCACRLUpdate call was
-	// successful, and should never be referred to outside of this function, so it should be safe to remove.
+	// Remove the staging symlink if it exists. It should not exist at all if the last update was successful, and
+	// should never be referred to outside of this function, so it should be safe to remove.
 	if err := os.Remove(mtlsNextSymlink); err != nil && !os.IsNotExist(err) {
 		// Successfully removing mtlsNextSymlink and receiving ErrNotExist are both acceptible; we just need
 		// mtlsNextSymlink to not be there. However, any other error should be returned.
