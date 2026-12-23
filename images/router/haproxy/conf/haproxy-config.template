@@ -9,6 +9,7 @@
 {{- $dynamicConfigManager := .DynamicConfigManager }}
 {{- $router_ip_v4_v6_mode := env "ROUTER_IP_V4_V6_MODE" "v4" }}
 {{- $router_disable_http2 := env "ROUTER_DISABLE_HTTP2" "false" }}
+{{- $router_disable_h2_upgrade := env "ROUTER_DISABLE_H2_UPGRADE" "false" }}
 {{- $haveClientCA := .HaveClientCA }}
 {{- $haveCRLs := .HaveCRLs }}
 
@@ -230,6 +231,11 @@ listen stats
   bind :{{ if (gt .StatsPort 0) }}{{ .StatsPort }}{{ else }}1936{{ end }}
     {{- end }}
   mode http
+
+  {{- if isTrue $router_disable_h2_upgrade }}
+  option disable-h2-upgrade
+  {{- end }}
+
   # Health check monitoring uri.
   monitor-uri /healthz
 
@@ -258,6 +264,10 @@ frontend public
 
   {{- if isTrue (env "ROUTER_IDLE_CLOSE_ON_RESPONSE") }}
   option idle-close-on-response
+  {{- end }}
+
+  {{- if isTrue $router_disable_h2_upgrade }}
+  option disable-h2-upgrade
   {{- end }}
 
   tcp-request inspect-delay {{ firstMatch $timeSpecPattern (env "ROUTER_INSPECT_DELAY") "5s" }}
@@ -401,6 +411,10 @@ frontend fe_sni
   option idle-close-on-response
   {{- end }}
 
+  {{- if isTrue $router_disable_h2_upgrade }}
+  option disable-h2-upgrade
+  {{- end }}
+
     {{- range $idx, $captureHeader := .CaptureHTTPRequestHeaders }}
   capture request header {{ $captureHeader.Name }} len {{ $captureHeader.MaxLength }}
     {{- end }}
@@ -532,6 +546,10 @@ frontend fe_no_sni
 
   {{- if isTrue (env "ROUTER_IDLE_CLOSE_ON_RESPONSE") }}
   option idle-close-on-response
+  {{- end }}
+
+  {{- if isTrue $router_disable_h2_upgrade }}
+  option disable-h2-upgrade
   {{- end }}
 
     {{- range $idx, $captureHeader := .CaptureHTTPRequestHeaders }}
