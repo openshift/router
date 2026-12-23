@@ -512,7 +512,7 @@ var _ = g.Describe("[sig-network-edge][Feature:Router][OTP][Level0] Network_Edge
 		o.Expect(findAnnotation).NotTo(o.ContainSubstring(`haproxy.router.openshift.io/rate-limit-connections.rate-http: "3"`))
 
 		compat_otp.By("11. Verify the haproxy configuration to ensure the http rate limit is configured")
-		util.EnsureHaproxyBlockConfigContains(oc, podName, backendName1, []string{"src_http_req_rate", "tcp-request content reject if { src_http_req_rate ge 3 }"})
+		util.EnsureHaproxyBlockConfigContains(oc, podName, backendName1, []string{"src_http_req_rate", "http-request deny deny_status 429 if { src_http_req_rate ge 3 }"})
 	})
 
 	//Author:iamin
