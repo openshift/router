@@ -334,6 +334,93 @@ func TestHAProxyQATConfig(t *testing.T) {
 	}
 }
 
+// TestHAProxyDisableH2UpgradeConfig verifies that the implicit HTTP/2 upgrade
+// is disabled on the HTTP frontends that receive client traffic only if
+// ROUTER_DISABLE_H2_UPGRADE is true, regardless of ROUTER_DISABLE_HTTP2, and
+// that TCP frontends never disable it, since the option requires HTTP mode.
+func TestHAProxyDisableH2UpgradeConfig(t *testing.T) {
+	const directive = "option disable-h2-upgrade"
+	frontends := []struct {
+		http bool
+		name string
+	}{
+		{http: true, name: "listen stats"},
+		{http: true, name: "frontend public"},
+		{http: true, name: "frontend fe_sni"},
+		{http: true, name: "frontend fe_no_sni"},
+		{http: false, name: "frontend public_ssl"},
+	}
+
+	testCases := []struct {
+		name             string
+		disableHTTP2     string
+		disableH2Upgrade string
+		expected         bool
+	}{
+		{name: "both unset", expected: false},
+		{name: "h2 upgrade disable false", disableH2Upgrade: "false", expected: false},
+		{name: "h2 upgrade disable true", disableH2Upgrade: "true", expected: true},
+		{name: "only http2 disabled", disableHTTP2: "true", expected: false},
+		{name: "http2 and h2 upgrade disabled", disableHTTP2: "true", disableH2Upgrade: "true", expected: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ROUTER_DISABLE_HTTP2", tc.disableHTTP2)
+			t.Setenv("ROUTER_DISABLE_H2_UPGRADE", tc.disableH2Upgrade)
+
+			rendered := renderHAProxyConfig(t, templateData{BindPorts: true})
+			sections := configSections(rendered)
+
+			for _, f := range frontends {
+				section, found := sections[f.name]
+				require.True(t, found, "missing %s", f.name)
+				if f.http && tc.expected {
+					assert.True(t, sectionHasDirective(section, directive), "missing %s: %s", directive, section)
+				} else {
+					assert.False(t, sectionHasDirective(section, directive), "have %s: %s", directive, section)
+				}
+			}
+		})
+	}
+}
+
+// configSections returns the content of each section of a rendered HAProxy
+// configuration, indexed by the section header, for example "frontend public".
+func configSections(rendered string) map[string]string {
+	sections := make(map[string]string)
+	var header string
+	var content strings.Builder
+	flush := func() {
+		if header != "" {
+			sections[header] = content.String()
+		}
+		content.Reset()
+	}
+	for line := range strings.SplitSeq(rendered, "\n") {
+		// The template always renders the config having section headers unindented.
+		// A valid HAProxy keyword starting a new section has [a..z] as its prefix.
+		if line != "" && line[0] >= 'a' && line[0] <= 'z' {
+			flush()
+			header = strings.Join(strings.Fields(line), " ")
+		}
+		content.WriteString(line)
+		content.WriteString("\n")
+	}
+	flush()
+	return sections
+}
+
+// sectionHasDirective reports whether a section contains the given directive,
+// ignoring indentation.
+func sectionHasDirective(section, directive string) bool {
+	for line := range strings.SplitSeq(section, "\n") {
+		if strings.Join(strings.Fields(line), " ") == directive {
+			return true
+		}
+	}
+	return false
+}
+
 // TestHAProxyAutoSNIOptOutConfig verifies that re-encrypt servers opt out of
 // the automatic SNI selection only if the HAProxy version supports it, right
 // after the existing TLS options, which are kept untouched, and that servers
